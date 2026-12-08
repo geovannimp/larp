@@ -922,9 +922,15 @@ fn anr_scheduled() -> bool {
     ANR_SCHEDULED.load(Relaxed)
 }
 
+/// The generator named by `ASKED_GENERATOR`'s value `asked_generator` (0:
+/// none named).
+fn selected_id(asked_generator: u32) -> Option<u32> {
+    (asked_generator != 0).then_some(asked_generator)
+}
+
 /// Whether ANR is the generator asked for by name.
 pub(crate) fn anr_selected() -> bool {
-    ASKED_GENERATOR.load(Relaxed) == ANR_ID
+    selected_id(ASKED_GENERATOR.load(Relaxed)) == Some(ANR_ID)
 }
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -1323,7 +1329,7 @@ impl Drop for NgxFeature {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     Generated(usize),
     Kept,
@@ -1676,69 +1682,77 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Result<Feature,
         }
     };
     memory("right before the frame generation feature is made");
-    let of = match made.generator {
-        Generator::Dlss => make_ngx(list, picture, render)
-            .map(Of::Ngx)
-            .ok_or_else(|| "DLSS frame generation: the feature could not be made (see the line before)".to_owned())?,
-        generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
-            generator.library(),
-            [picture.0, picture.1],
-            DXGI_FORMAT(picture.2),
-            render,
-            made.flags,
-        ) {
-            Ok(context) => Of::Fsr(context),
-            Err(why) => {
-                tracing::error!(
-                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                    render = format_args!("{}x{}", render[0], render[1]),
-                    flags = format_args!("{:#x}", made.flags),
-                    "{} frame generation: {why}; the title's frames are presented as they are",
-                    generator.name()
-                );
-                return Err(format!("{} frame generation: {why}", generator.name()));
-            }
-        },
-        Generator::Mvfg => match crate::mvfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render) {
-            Ok(context) => Of::Mvfg(context),
-            Err(why) => {
-                tracing::error!(
-                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                    render = format_args!("{}x{}", render[0], render[1]),
-                    "MVFG frame generation: {why}; the title's frames are presented as they are"
-                );
-                return Err(format!("MVFG frame generation: {why}"));
-            }
-        },
-        Generator::Anr => {
-            // A dispatch left over from before the layer's upscaler was
-            // turned off reaches here with nothing initialised: that is not
-            // the provider failing (the first present that can generate
-            // initialises it).
-            if crate::anrfg::max_generated().is_none() {
-                return Err("ANR frame generation: the provider was not prepared".to_owned());
-            }
-            // The real output is the provider's own, never the picture we
-            // present: a UAV of the same size, format and flags as the
-            // generated ones, made once for the feature.
-            let real = texture(&picture_desc([picture.0, picture.1], DXGI_FORMAT(picture.2)), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
-                .ok_or_else(|| "ANR frame generation: no texture for the real frame".to_owned())?;
-            let hdr = made.flags & 1 != 0;
-            match crate::anrfg::Feature::make(list, picture, render, hdr, real) {
-                Ok(feature) => Of::Anr(feature),
+    // The sample after it is taken whatever the making's result: the system
+    // figures around both are what the account is read from.
+    let of: Result<Of, String> = (|| {
+        Ok(match made.generator {
+            Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx).ok_or_else(|| {
+                "DLSS frame generation: the feature could not be made (see the line before)".to_owned()
+            })?,
+            generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
+                generator.library(),
+                [picture.0, picture.1],
+                DXGI_FORMAT(picture.2),
+                render,
+                made.flags,
+            ) {
+                Ok(context) => Of::Fsr(context),
                 Err(why) => {
                     tracing::error!(
                         picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
                         render = format_args!("{}x{}", render[0], render[1]),
-                        hdr,
-                        "{why}; the title's frames are presented as they are"
+                        flags = format_args!("{:#x}", made.flags),
+                        "{} frame generation: {why}; the title's frames are presented as they are",
+                        generator.name()
                     );
-                    return Err(why);
+                    return Err(format!("{} frame generation: {why}", generator.name()));
+                }
+            },
+            Generator::Mvfg => match crate::mvfg::Context::make([picture.0, picture.1], DXGI_FORMAT(picture.2), render) {
+                Ok(context) => Of::Mvfg(context),
+                Err(why) => {
+                    tracing::error!(
+                        picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                        render = format_args!("{}x{}", render[0], render[1]),
+                        "MVFG frame generation: {why}; the title's frames are presented as they are"
+                    );
+                    return Err(format!("MVFG frame generation: {why}"));
+                }
+            },
+            Generator::Anr => {
+                // A dispatch left over from before the layer's upscaler was
+                // turned off reaches here with nothing initialised: that is
+                // not the provider failing (the first present that can
+                // generate initialises it).
+                if crate::anrfg::max_generated().is_none() {
+                    return Err("ANR frame generation: the provider was not prepared".to_owned());
+                }
+                // The real output is the provider's own, never the picture we
+                // present: a UAV of the same size, format and flags as the
+                // generated ones, made once for the feature.
+                let real = texture(
+                    &picture_desc([picture.0, picture.1], DXGI_FORMAT(picture.2)),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+                .ok_or_else(|| "ANR frame generation: no texture for the real frame".to_owned())?;
+                let hdr = made.flags & 1 != 0;
+                match crate::anrfg::Feature::make(list, picture, render, hdr, real) {
+                    Ok(feature) => Of::Anr(feature),
+                    Err(why) => {
+                        tracing::error!(
+                            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                            render = format_args!("{}x{}", render[0], render[1]),
+                            hdr,
+                            "{why}; the title's frames are presented as they are"
+                        );
+                        return Err(why);
+                    }
                 }
             }
-        }
-    };
+        })
+    })();
     memory("right after the frame generation feature is made");
+    let of = of?;
     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
     match &of {
         Of::Ngx(_) => tracing::info!(
@@ -2209,21 +2223,31 @@ fn reset_frame(generator: Generator, anew: bool, input_reset: bool, has_earlier:
     anew || input_reset || !has_earlier || (generator == Generator::Anr && fresh_feature)
 }
 
-/// What a successful generation shows: the pictures generated to each of
-/// the title's frame, then its own, or the title's own alone where nothing
-/// is generated. ANR's reset evaluation only establishes history, and a
-/// failed one shows the title's own picture.
+/// What a frame's evaluations lead to: what is shown now, how many
+/// generated pictures are counted and queued after it, and whether this
+/// frame becomes the camera history for the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Planned {
-    Generated(u32),
-    Kept,
+struct Scheduled {
+    shown: Shown,
+    counted: u32,
+    advance_history: bool,
 }
 
-fn plan(generator: Generator, reset: bool, each: u32, failed: bool) -> Planned {
-    if failed || (generator == Generator::Anr && reset) {
-        Planned::Kept
+impl Scheduled {
+    /// A frame shown as the title's alone, with nothing generated and no
+    /// history advanced: a failed evaluation.
+    const FAILED: Scheduled = Scheduled { shown: Shown::Kept, counted: 0, advance_history: false };
+}
+
+/// What a successful frame of `generator` shows: ANR's reset evaluation
+/// only establishes history, so the title's own picture alone; any other
+/// shows its first generated picture and queues the rest of `each` before
+/// the title's own.
+fn schedule(generator: Generator, reset: bool, each: u32) -> Scheduled {
+    if generator == Generator::Anr && reset {
+        Scheduled { shown: Shown::Kept, counted: 0, advance_history: true }
     } else {
-        Planned::Generated(each)
+        Scheduled { shown: Shown::Generated(0), counted: each, advance_history: true }
     }
 }
 
@@ -2719,44 +2743,47 @@ pub(crate) fn present(
                 );
             }
         }
-        // The title's picture is in ours: shown from there, once.
-        p.anew = true;
-        p.earlier = None;
+        // The title's picture is in ours: shown from there, once, and the
+        // history waits for a frame whose evaluation succeeded.
+        let planned = Scheduled::FAILED;
+        p.anew = !planned.advance_history;
+        p.earlier = planned.advance_history.then_some(view);
         if generator == Generator::Anr {
             ANR_SCHEDULED.store(false, Relaxed);
         }
-        p.show(host, Shown::Kept);
+        p.show(host, planned.shown);
         return true;
     }
     p.failures = 0;
-    p.anew = false;
-    p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    let each_planned = match plan(generator, reset, each, false) {
-        Planned::Generated(each) => each,
-        Planned::Kept => {
+    let planned = schedule(generator, reset, each);
+    p.anew = !planned.advance_history;
+    p.earlier = planned.advance_history.then_some(view);
+    match planned.shown {
+        Shown::Kept => {
             // ANR's reset evaluation fed its history and showed the title's
             // picture alone: nothing generated is counted or queued.
             ANR_SCHEDULED.store(false, Relaxed);
             p.show(host, Shown::Kept);
             return true;
         }
-    };
-    GENERATED[generator.index()].fetch_add(u64::from(each_planned), Relaxed);
+        Shown::Generated(_) => {}
+    }
+    GENERATED[generator.index()].fetch_add(u64::from(planned.counted), Relaxed);
     crate::host::frames_generated();
     if generator == Generator::Anr {
         ANR_SCHEDULED.store(true, Relaxed);
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    p.show(host, planned.shown);
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each_planned + 1);
-    for k in 1..each_planned {
+    let step = p.interval / (planned.counted + 1);
+    for k in 1..planned.counted {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each_planned, Shown::Kept));
+    p.waiting.push_back((now + step * planned.counted, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -3409,7 +3436,9 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod anr_tests {
-    use super::{ANR_ID, Generator, Planned, generator_of, plan, reset_frame, streamline_count};
+    use super::{
+        ANR_ID, Generator, Scheduled, Shown, generator_of, reset_frame, schedule, selected_id, streamline_count,
+    };
 
     /// ANR is chosen only where it is named: the default and an unknown
     /// value still leave DLSS (or FSR) the default's.
@@ -3427,6 +3456,22 @@ mod anr_tests {
         ] {
             assert_eq!(generator_of(value), Some(generator), "{value}");
         }
+    }
+
+    /// The selector the production wiring reads (`selected_id`, which
+    /// `anr_selected` compares with `ANR_ID`) yields the named ANR id, and
+    /// the count Streamline is asked for from it is zero.
+    #[test]
+    fn a_named_anr_is_the_id_streamline_sees() {
+        assert_eq!(selected_id(ANR_ID), Some(ANR_ID));
+        assert_eq!(selected_id(0), None);
+        for named in [1, 2, 3, 4] {
+            assert_eq!(selected_id(named), Some(named), "{named}");
+        }
+        assert_eq!(streamline_count(selected_id(ANR_ID), 3), 0);
+        assert_eq!(streamline_count(selected_id(ANR_ID), 0), 0);
+        assert_eq!(streamline_count(selected_id(1), 3), 3);
+        assert_eq!(streamline_count(selected_id(0), 3), 3);
     }
 
     /// With ANR selected, Streamline's frame generation is asked for none,
@@ -3456,7 +3501,8 @@ mod anr_tests {
     }
 
     /// A reset frame on ANR feeds its history and shows the title's own
-    /// picture alone: no generated picture is queued or counted.
+    /// picture alone: no generated picture is queued or counted. The values
+    /// asserted are the ones `present` takes from `schedule`.
     #[test]
     fn reset_frames_schedule_no_generated_anr_pictures() {
         for (anew, input_reset, has_earlier, fresh) in [
@@ -3467,26 +3513,37 @@ mod anr_tests {
         ] {
             let reset = reset_frame(Generator::Anr, anew, input_reset, has_earlier, fresh);
             assert!(reset, "{anew} {input_reset} {has_earlier} {fresh}");
-            assert_eq!(plan(Generator::Anr, reset, 2, false), Planned::Kept);
+            assert_eq!(
+                schedule(Generator::Anr, reset, 2),
+                Scheduled { shown: Shown::Kept, counted: 0, advance_history: true },
+            );
         }
     }
 
-    /// A healthy 3x frame schedules two generated pictures before the
-    /// title's own, which the pacer shows last.
+    /// A healthy 3x frame shows its first generated picture, counts the two
+    /// generated pictures and queues them before the title's own, which the
+    /// pacer shows last (`present` reads all three from `schedule`).
     #[test]
     fn a_healthy_three_x_anr_frame_generates_two_before_the_titles() {
         let reset = reset_frame(Generator::Anr, false, false, true, false);
         assert!(!reset);
-        assert_eq!(plan(Generator::Anr, reset, 2, false), Planned::Generated(2));
+        assert_eq!(
+            schedule(Generator::Anr, reset, 2),
+            Scheduled { shown: Shown::Generated(0), counted: 2, advance_history: true },
+        );
     }
 
-    /// A failed generation queues no generated picture, for ANR or any
-    /// other generator.
+    /// A failed evaluation is shown as the title's picture alone, counts
+    /// nothing and keeps the history where it was: the exact value
+    /// `present` uses for its failure path.
     #[test]
     fn a_failed_generation_schedules_no_generated_pictures() {
+        assert_eq!(
+            Scheduled::FAILED,
+            Scheduled { shown: Shown::Kept, counted: 0, advance_history: false },
+        );
         for generator in Generator::ALL {
-            assert_eq!(plan(generator, false, 2, true), Planned::Kept, "{generator:?}");
-            assert_eq!(plan(generator, true, 2, true), Planned::Kept, "{generator:?}");
+            assert_ne!(schedule(generator, false, 2), Scheduled::FAILED, "{generator:?}");
         }
     }
 
@@ -3494,7 +3551,11 @@ mod anr_tests {
     #[test]
     fn other_generators_generate_on_reset_frames() {
         for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
-            assert_eq!(plan(generator, true, 2, false), Planned::Generated(2), "{generator:?}");
+            assert_eq!(
+                schedule(generator, true, 2),
+                Scheduled { shown: Shown::Generated(0), counted: 2, advance_history: true },
+                "{generator:?}",
+            );
         }
     }
 }
