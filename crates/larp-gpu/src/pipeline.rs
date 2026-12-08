@@ -418,9 +418,18 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        let mut all = Writes::default();
+        for p in &programs {
+            let w = writes(p);
+            all.buffer |= w.buffer;
+            all.by_address |= w.by_address;
+            all.images |= w.images;
+        }
+        (all.buffer, all.by_address, all.images)
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -463,67 +472,60 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
+/// What a console program writes through unordered access: buffer memory
+/// (a buffer, typed-buffer, scalar-memory, flat or global store or atomic,
+/// or a raw address), texture memory (an image store or atomic), and
+/// whether it holds code that is not all known (an instruction of those
+/// kinds outside our table, an indirect jump, code that does not decode).
+/// Stores to the program's own scratch memory do not count: they never
+/// reach a buffer's host copy. One decode answers all three; each of the
+/// three used to decode the program again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Writes {
+    buffer: bool,
+    by_address: bool,
+    images: bool,
 }
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
+fn writes(program: &larp_shader::NativeProgram) -> Writes {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return Writes {
+            buffer: true,
+            by_address: true,
+            images: true,
+        };
     };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
+    let mut w = Writes::default();
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    w.buffer = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+                    w.buffer = true;
+                    w.by_address = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    w.buffer = true;
+                    w.by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    w.images = true;
+                }
+            }
+            _ => {}
         }
-    })
+    }
+    w
 }
 
 #[repr(C)]
@@ -1119,5 +1121,102 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod writes_tests {
+    use super::*;
+    use larp_shader::{HwStage, NativeProgram, native::StageIo};
+
+    fn program(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    fn flags(words: &[u32]) -> (bool, bool, bool) {
+        let w = writes(&program(words));
+        (w.buffer, w.by_address, w.images)
+    }
+
+    #[test]
+    fn one_decode_classifies_every_store_kind() {
+        const ENDPGM: u32 = 0xBF81_0000;
+        const MOV: u32 = 0xBE80_0300; // s_mov_b32 s0, s0
+        const SETPC: u32 = 0xBE80_2000; // s_setpc_b64
+        const BUFFER_STORE: [u32; 2] = [0xE070_0000, 0]; // buffer_store_dword
+        const SCALAR_STORE: [u32; 2] = [0xF460_0000, 0]; // s_buffer_store_dword
+        const GLOBAL_STORE: [u32; 2] = [0xDC70_8000, 0]; // global_store_dword
+        const IMAGE_STORE: [u32; 2] = [0xF020_0000, 0]; // image_store
+
+        assert_eq!(flags(&[MOV, ENDPGM]), (false, false, false));
+        assert_eq!(flags(&[BUFFER_STORE[0], BUFFER_STORE[1], ENDPGM]), (true, false, false));
+        assert_eq!(flags(&[SCALAR_STORE[0], SCALAR_STORE[1], ENDPGM]), (true, true, false));
+        assert_eq!(flags(&[GLOBAL_STORE[0], GLOBAL_STORE[1], ENDPGM]), (true, true, false));
+        assert_eq!(flags(&[IMAGE_STORE[0], IMAGE_STORE[1], ENDPGM]), (false, false, true));
+        assert_eq!(flags(&[SETPC, ENDPGM]), (true, true, false));
+        assert_eq!(
+            flags(&[IMAGE_STORE[0], IMAGE_STORE[1], BUFFER_STORE[0], BUFFER_STORE[1], ENDPGM]),
+            (true, false, true)
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn three_decodes_against_one() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let n = 2000usize;
+        let mut words: Vec<u32> = (0..n)
+            .map(|i| {
+                let dst = (i % 32) as u32;
+                let src1 = ((i + 1) % 32) as u32;
+                let src0 = 256 + ((i + 2) % 32) as u32;
+                match i % 3 {
+                    0 => (0x03 << 25) | (dst << 17) | (src1 << 9) | src0,
+                    1 => (0x07 << 25) | (dst << 17) | (src1 << 9) | src0,
+                    _ => (0x3F << 25) | (dst << 17) | (0x06 << 9) | src0,
+                }
+            })
+            .collect();
+        words.push(0xBF81_0000);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = program(&words);
+        let iters = 100usize;
+        let t = Instant::now();
+        for _ in 0..iters {
+            black_box(larp_shader::gfx10::decode(black_box(&code)).unwrap().len());
+            black_box(larp_shader::gfx10::decode(black_box(&code)).unwrap().len());
+            black_box(larp_shader::gfx10::decode(black_box(&code)).unwrap().len());
+        }
+        let three = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let t = Instant::now();
+        for _ in 0..iters {
+            black_box(writes(black_box(&p)));
+        }
+        let one = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!("{n} insts: three decodes {three:.2} us, one decode {one:.2} us per program");
+    }
+
+    #[test]
+    fn code_that_does_not_decode_counts_as_every_write() {
+        let odd = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: vec![0, 1, 2],
+        };
+        let w = writes(&odd);
+        assert_eq!((w.buffer, w.by_address, w.images), (true, true, true));
     }
 }
