@@ -65,6 +65,46 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+/// ANR's depth and motion copies are separate from other generators'.
+/// Their writes and evaluations form one chain across the host queues.
+#[derive(Default)]
+struct AnrInputOrder {
+    /// The host-list recording that last wrote the copies.
+    recording: u64,
+    /// The host queue fence after the latest write or evaluation.
+    queue: usize,
+    fence: u64,
+}
+
+impl AnrInputOrder {
+    fn wait_for(&self, queue: usize) -> u64 {
+        if queue == self.queue { 0 } else { self.fence }
+    }
+
+    fn producer_wait(&self, recording: u64) -> Option<u64> {
+        (self.recording == recording).then(|| self.wait_for(crate::queues::GRAPHICS))
+    }
+}
+
+#[cfg(test)]
+mod anr_input_order_tests {
+    use super::AnrInputOrder;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn anr_only_reads_a_confirmed_recording_and_orders_both_queues() {
+        let mut order = AnrInputOrder::default();
+        assert_eq!(order.producer_wait(42), None, "recording alone is not submission");
+        order = AnrInputOrder { recording: 42, queue: COMPUTE, fence: 70 };
+        assert_eq!(order.producer_wait(42), Some(70), "generation waits for the compute write");
+        assert_eq!(order.producer_wait(41), None, "an overwritten recording cannot be read");
+
+        order = AnrInputOrder { queue: GRAPHICS, fence: 19, ..order };
+        assert_eq!(order.wait_for(COMPUTE), 19, "compute cannot overwrite the graphics read");
+        assert_eq!(order.wait_for(GRAPHICS), 0, "the same queue already orders its own accesses");
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -79,6 +119,9 @@ pub(crate) struct Host {
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
+    /// ANR's copy ordering, updated under the submission lock so no writer
+    /// can overtake the generation list between its wait and signal.
+    anr_inputs: Mutex<AnrInputOrder>,
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
@@ -3474,6 +3517,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_queue_lock: Mutex::new(()),
+            anr_inputs: Mutex::default(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -3796,6 +3840,8 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// This recording writes the private ANR depth and motion copies.
+    anr_inputs: std::sync::atomic::AtomicBool,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -8389,6 +8435,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                anr_inputs: std::sync::atomic::AtomicBool::new(false),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -11268,6 +11315,36 @@ impl Host {
         Ok(())
     }
 
+    /// Whether the last submitted write matches the frame's inputs.
+    pub(crate) fn anr_inputs_ready(&self, recording: u64) -> bool {
+        self.anr_inputs.lock().unwrap_or_else(|e| e.into_inner()).producer_wait(recording).is_some()
+    }
+
+    /// Like `run_own`, but orders ANR's input reads against the title's
+    /// submissions on both host queues. A held, skipped or superseded
+    /// input recording gives false without sending the generation list.
+    pub(crate) fn run_anr(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        recording: u64,
+    ) -> windows::core::Result<bool> {
+        use crate::queues::{GRAPHICS, WHY_SHARED};
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.anr_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck under the submission lock: a write may have arrived while
+        // the generation list was being recorded.
+        let Some(after) = order.producer_wait(recording) else { return Ok(false) };
+        self.order(GRAPHICS, after, WHY_SHARED);
+        self.run_own(list, fence, value)?;
+        let fence = self.signal(&mut submitted, GRAPHICS).unwrap_or_else(|e| {
+            fail(format_args!("ANR's list was sent but its input-read fence could not be signalled ({e})"))
+        });
+        *order = AnrInputOrder { recording, queue: GRAPHICS, fence };
+        Ok(true)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -11580,6 +11657,7 @@ impl Host {
         let mut scopes = scopes::Scopes::default();
         #[cfg(feature = "diagnostics")]
         let timed = !late && timing_on();
+        let mut anr_recording = 0;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
@@ -11655,7 +11733,11 @@ impl Host {
                     scopes.title(first, named.iter().map(|(&key, n)| (key, n.none)));
                 }
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                let native = list.list.cast().ok();
+                if native.is_some() && list.anr_inputs.load(Ordering::Relaxed) {
+                    anr_recording = list.id();
+                }
+                lists.push(native);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11819,6 +11901,13 @@ impl Host {
         } else {
             None
         };
+        // The actual lists, not the title's publication of pending inputs,
+        // determine the producer. Held lists reach this point when sent.
+        let mut anr_order = (anr_recording != 0).then(|| {
+            let order = self.anr_inputs.lock().unwrap_or_else(|e| e.into_inner());
+            self.order(queue, order.wait_for(queue), crate::queues::WHY_SHARED);
+            order
+        });
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -11844,6 +11933,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if let Some(order) = anr_order.as_deref_mut() {
+                *order = AnrInputOrder { recording: anr_recording, queue, fence };
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -12014,6 +12106,9 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if let Some(order) = anr_order.as_deref_mut() {
+            *order = AnrInputOrder { recording: anr_recording, queue, fence: submitted[queue] };
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
@@ -12567,6 +12662,7 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.anr_inputs.store(false, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -13164,6 +13260,12 @@ impl HostList {
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+    }
+
+    /// Marks the copy commands and names this exact recording for the present.
+    pub(crate) fn mark_anr_inputs(&self) -> u64 {
+        self.anr_inputs.store(true, Ordering::Relaxed);
+        self.id()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -20945,6 +21047,7 @@ pub(crate) mod pix_test_support {
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            anr_inputs: std::sync::atomic::AtomicBool::new(false),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),

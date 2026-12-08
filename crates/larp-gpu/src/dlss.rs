@@ -666,8 +666,8 @@ impl Map {
     ///
     /// # Safety
     /// `params` points at a live object whose first word is a pointer to a
-    /// table matching [`LAYOUTS`]`[0]`, and calls into it are serialized
-    /// (the object is not shared without a lock).
+    /// table matching [`LAYOUTS`]`[0]`. The returned map and any copies
+    /// may be used only while the object lives and access is serialized.
     pub(crate) unsafe fn msvc(params: *mut Params) -> Map {
         Map { params, layout: LAYOUTS[0] }
     }
