@@ -198,3 +198,17 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-i
 On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch. On RTX 20/30, an external unlocker's NGX detours can also make larp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
 
 `LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.
+
+---
+
+## 7. ANR Frame Generation (optional, separate install)
+
+[ANR](https://github.com/apex-compute/ANR) (Apex Neural Rendering) is an optional frame generator that runs on LARP's own native frame-generation presenter and pacer. It is not bundled and LARP never downloads it: install it yourself, and check the publisher's archive digest before extracting.
+
+1. **Download the provider.** From the [FG-V.B20 release](https://github.com/apex-compute/ANR/releases/tag/FG-V.B20), download `anr-fg-V.B20-addon.zip`. Its expected SHA-256 is `750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae`. Check it before extracting (`Get-FileHash anr-fg-V.B20-addon.zip -Algorithm SHA256` in PowerShell) and stop if the digest differs.
+2. **Copy the provider beside `larp.exe`.** Extract the archive and copy its complete `Apex Neural Rendering FG\dlssg\` folder to `<larp.exe dir>\anr\dlssg\` (normally `Larp\bin\anr\dlssg\`). Inside that folder, rename **only** `nvngx_dlssg.dll` to `anr_fg.dll`, and leave the other files (`nr_fg.ini`, `path_table.json`, `size_table.json`, `adapters\`, `kernels\`, `kernels-portable\`, `programs\`) as shipped. LARP loads ANR only from that fixed path: do not put it under `dlss\`, `streamline\` or `LARP_DLSS_PATH`, and do not rename any other file.
+3. **Do not use the OptiScaler proxy or the add-on scripts.** LARP calls the provider directly; ANR needs no OptiScaler install, DLL proxy or new environment override, and none is supported for it.
+4. **Turn on frame generation first.** ANR generates between the title's frames, so LARP's frame generation has to be on and the layer's upscaler running (DLSS or FSR): `F10` → Frames → Generation → **Frame generation** → `2x`–`6x`. ANR requires LARP's own pacing (the `ngx` backend): if `LARP_FG_BACKEND=streamline` is set, change it to `ngx` and restart.
+5. **Choose ANR.** In `F10` → Frames → Generation → **Frame generator**, select **ANR** (or set `LARP_FRAME_GENERATOR=anr` or `5`, which wins over the saved value). A missing or unreadable `anr_fg.dll` is reported in the menu status and only real frames are presented; ANR is never silently replaced by DLSS or FSR. Selecting another generator, or restarting after fixing the installation, returns to a working setup.
+
+The provider's own `max_generated` setting (stock `nr_fg.ini`: `5`) caps the multiplier ANR can reach; the `F10` **Frame generation** row is clamped to it while the requested value is kept for later.
