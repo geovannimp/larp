@@ -283,6 +283,8 @@ pub(crate) struct Feature {
 // resource is COM's. A feature may be retired from the pacer's thread, so
 // its release there must be serialized the same way.
 unsafe impl Send for Feature {}
+// SAFETY: all map mutation and provider calls are serialized by the module lock.
+unsafe impl Sync for Feature {}
 
 impl Feature {
     /// Makes the provider's feature on the open `list` for pictures of
