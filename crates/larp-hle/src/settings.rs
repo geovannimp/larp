@@ -2169,7 +2169,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_generator_env_wins_over_a_saved_pick() {
+    fn anr_env_wins_over_a_saved_pick() {
         let def = SETTINGS
             .iter()
             .find(|s| s.target == Target::FrameGenerator)
