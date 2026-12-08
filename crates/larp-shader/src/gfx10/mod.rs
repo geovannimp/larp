@@ -46,6 +46,45 @@ pub enum Encoding {
     Scratch,
 }
 
+/// The dwords of one instruction, inline: at most [`Words::MAX`], the
+/// longest encoding the ISA has (a MIMG with three extra address dwords).
+///
+/// An IR keeps one per instruction for as long as the program lives, so a
+/// heap block each was allocator traffic and scattered memory in the
+/// middle of `ir::build` (measured by `benchmark_decode_and_ir_build`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    len: u8,
+    data: [u32; 6],
+}
+
+impl Words {
+    /// The most dwords an instruction takes.
+    pub const MAX: usize = 6;
+
+    /// `words`, at most [`Words::MAX`] of them (`new`'s callers never pass
+    /// more: the decodings below are bounded by the encodings' lengths).
+    pub fn new(words: &[u32]) -> Self {
+        debug_assert!(
+            words.len() <= Self::MAX,
+            "an instruction of more than {} dwords",
+            Self::MAX
+        );
+        let n = words.len().min(Self::MAX);
+        let mut data = [0; Self::MAX];
+        data[..n].copy_from_slice(&words[..n]);
+        Self { len: n as u8, data }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -53,7 +92,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
@@ -286,11 +325,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut dwords = [0u32; Words::MAX];
+    for (i, w) in dwords.iter_mut().take(len).enumerate() {
+        *w = word(i)?;
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: Words::new(&dwords[..len]),
     })
 }
 
