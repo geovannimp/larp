@@ -20,6 +20,8 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+/// Apex Neural Rendering's frame generation, through its own D3D12 provider.
+mod anrfg;
 mod askwhy;
 mod texheap;
 mod barriers;
