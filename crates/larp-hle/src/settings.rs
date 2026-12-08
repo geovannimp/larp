@@ -70,6 +70,13 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
+    /// Change the saved selection with its INI token, not its display text.
+    fn save_pick(&mut self, file: &mut file::File, to: Pick) {
+        self.wanted = to;
+        let value = to.map_or("default", |i| self.def.choices[i].text);
+        file.set(self.def.key, value, self.def.page);
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
@@ -402,6 +409,15 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// ANR's runtime advice still applies when the environment fixes the choice.
+fn fixed_status(target: Target) -> String {
+    if matches!(target, Target::FrameGenerator | Target::FrameGeneration) && larp_gpu::dlssfg::anr_selected() {
+        ours_status(target)
+    } else {
+        String::new()
     }
 }
 
@@ -1216,21 +1232,24 @@ mod tests {
             .iter()
             .find(|s| s.target == Target::FrameGenerator)
             .unwrap();
-        let anr = def
-            .choices
-            .iter()
-            .position(|c| c.text == "anr")
-            .expect("ANR offers a choice");
-        assert_eq!(def.choices[anr].value, 5.0);
-        let opt = Opt {
+        let pick = parse(def, "ANR").expect("ANR is a choice");
+        let mut ini = file::File::parse("[picture]\n[untested]\n");
+        let mut opt = Opt {
             def,
-            wanted: Some(anr),
-            running: Some(anr),
+            wanted: None,
+            running: None,
             queued: None,
             title: None,
             env: None,
         };
-        assert_eq!(opt.display_text(Some(anr)), "ANR");
+        opt.save_pick(&mut ini, pick);
+        let text = ini.text();
+        assert_eq!(text, "[picture]\nframe_generator = anr\n[untested]\n");
+        let saved = file::File::parse(&text);
+        let entry = saved.entries().find(|entry| entry.key == def.key).unwrap();
+        opt.running = parse(def, entry.value).expect("the saved token is understood");
+        assert_eq!(opt.written(), Some(5.0));
+        assert_eq!(opt.display_text(opt.running), "ANR");
     }
 
     #[test]
@@ -1239,15 +1258,13 @@ mod tests {
             .iter()
             .find(|s| s.target == Target::FrameGenerator)
             .unwrap();
-        let dlss = def
-            .choices
-            .iter()
-            .position(|c| c.text == "dlss")
-            .expect("DLSS offers a choice");
+        let saved = file::File::parse("[picture]\nframe_generator = dlss\n");
+        let entry = saved.entries().find(|entry| entry.key == def.key).unwrap();
+        let dlss = parse(def, entry.value).expect("the saved DLSS token is understood");
         let opt = Opt {
             def,
-            wanted: Some(dlss),
-            running: Some(dlss),
+            wanted: dlss,
+            running: dlss,
             queued: None,
             title: None,
             env: Some(("5".to_owned(), 5.0)),

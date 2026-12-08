@@ -484,6 +484,8 @@ struct View {
     picked: usize,
     help_title: String,
     help_text: String,
+    /// Runtime feedback on an environment-fixed row, before its options.
+    fixed_note: Option<(String, String)>,
     options: Vec<(String, bool)>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
@@ -698,6 +700,7 @@ fn view(s: &State) -> View {
             });
         }
     }
+    let mut fixed_note = None;
     let (help_title, help_text, options, mut notes) = match list.get(at) {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
@@ -826,7 +829,15 @@ fn view(s: &State) -> View {
                 }
             }
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+                (Some((text, _)), Some(var)) => {
+                    let note = larp_core::i18n::format("menu.effect.env", &[&var, text]);
+                    let status = super::fixed_status(opt.def.target);
+                    if status.is_empty() {
+                        notes.push(note);
+                    } else {
+                        fixed_note = Some((note, status));
+                    }
+                }
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);
@@ -868,6 +879,7 @@ fn view(s: &State) -> View {
         picked,
         help_title: upper(&help_title, chinese),
         help_text,
+        fixed_note,
         options,
         choosing: s.menu.look.choosing,
         notes,
@@ -1663,6 +1675,21 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
         hy += step;
     }
+    let draw_note = |c: &mut Canvas, hy: &mut f32, warn: &str, plain: &str| {
+        for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
+                if *hy > 990.0 {
+                    break;
+                }
+                c.text(geo.x(hx0), geo.y(*hy), &l, f, ink);
+                *hy += step;
+            }
+        }
+    };
+    if let Some((note, status)) = &v.fixed_note {
+        hy += 18.0;
+        draw_note(&mut c, &mut hy, note, status);
+    }
     if v.options.len() > 1 {
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
@@ -1684,15 +1711,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         for note in &v.notes {
             // A line after a tab: plain help under the pink warning, in white.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
+            draw_note(&mut c, &mut hy, warn, plain);
         }
     }
 
@@ -1782,6 +1801,7 @@ mod tests {
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
+            fixed_note: None,
             options: vec![("a".into(), true), ("b".into(), false)],
             choosing: None,
             notes: vec!["note\tplain".into()],

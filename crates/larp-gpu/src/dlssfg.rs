@@ -92,7 +92,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_UAV_BARRIER,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -317,7 +318,7 @@ pub fn status() -> String {
     }
     // ANR, named, is answered by its own line: Streamline's status must not
     // stand for it (the two cannot run together).
-    let anr = ASKED_GENERATOR.load(Relaxed) == ANR_ID;
+    let anr = anr_selected();
     if !anr
         && let Some(said) = crate::slfg::status()
     {
@@ -833,11 +834,16 @@ struct InputCopies {
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
+    /// ANR brackets these textures on the graphics queue; the other
+    /// generators never read or write ANR's ordered copy pair.
+    anr: bool,
 }
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
+    /// The exact host-list recording that produced ANR's copies.
+    anr_recording: Option<u64>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -891,15 +897,9 @@ fn anr_scheduled() -> bool {
     ANR_SCHEDULED.load(Relaxed)
 }
 
-/// The generator named by `ASKED_GENERATOR`'s value `asked_generator` (0:
-/// none named).
-fn selected_id(asked_generator: u32) -> Option<u32> {
-    (asked_generator != 0).then_some(asked_generator)
-}
-
 /// Whether ANR is the generator asked for by name.
-pub(crate) fn anr_selected() -> bool {
-    selected_id(ASKED_GENERATOR.load(Relaxed)) == Some(ANR_ID)
+pub fn anr_selected() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == ANR_ID
 }
 
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
@@ -960,11 +960,11 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, anr: bool) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    if let Some(copies) = slot.as_ref().filter(|c| c.anr == anr && c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -978,6 +978,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
         made_for: [depth_key, vectors_key],
+        anr,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -1005,7 +1006,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let anr = running() == Some(Generator::Anr);
+    let Some(copies) = input_copies(depth, vectors, anr) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1030,6 +1032,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
         copies,
+        anr_recording: anr.then(|| list.mark_anr_inputs()),
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1205,8 +1208,8 @@ impl View {
 /// A list of ours and its allocator, our fence's value behind its last
 /// run, and that run's marks for the card's time.
 struct OwnList {
-    allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+    allocator: ID3D12CommandAllocator,
     sent: u64,
     zones: crate::cardzones::OwnerLanded,
 }
@@ -1416,8 +1419,7 @@ impl Presenting {
         if !crate::cardzones::times() {
             return;
         }
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1425,17 +1427,17 @@ impl Presenting {
 
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
-    /// signals our fence behind it. False if there was no list or it did
-    /// not run. The card's time in the list goes under `name` up to where
-    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    /// signals our fence behind it. False if the recording was discarded
+    /// without submitting it. Card time goes under `name` until another
+    /// mark (`crate::cardzones::OwnerLanded::mark`).
     fn run(
         &mut self,
         host: &Host,
         name: &'static str,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
-    ) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        anr_recording: Option<u64>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> bool,
+    ) -> windows::core::Result<bool> {
+        let finished = self.completed();
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1464,7 +1466,7 @@ impl Presenting {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return Err(e);
                     }
                 }
             }
@@ -1473,28 +1475,38 @@ impl Presenting {
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            (|| -> windows::core::Result<bool> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                record(&own.list, &own.zones);
+                if !record(&own.list, &own.zones) {
+                    return Ok(false);
+                }
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                match anr_recording {
+                    Some(recording) => host.run_anr(&own.list, &self.fence, self.sent + 1, recording),
+                    None => host.run_own(&own.list, &self.fence, self.sent + 1).map(|()| true),
+                }
             })()
         };
-        match ran {
-            Ok(()) => {
+        match &ran {
+            Ok(true) => {
                 self.sent += 1;
                 own.sent = self.sent;
-                true
+            }
+            Ok(false) => {
+                // A provider may have recorded invalid commands before
+                // failing. Discard the list and allocator, without closing
+                // or submitting that recording.
+                self.lists.swap_remove(index);
             }
             Err(e) => {
                 own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
             }
         }
+        ran
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1523,7 +1535,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let ran = self.run(host, CARD_SHOWN, None, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1555,12 +1567,13 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            true
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
+        if matches!(ran, Ok(true)) {
             self.present();
         }
     }
@@ -1590,12 +1603,30 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
+    fn completed(&self) -> u64 {
+        // SAFETY: our fence. UINT64_MAX reports device removal, not completion.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            crate::host::fail(format_args!("frame generation's fence reported device removal"));
+        }
+        completed
+    }
+
+    /// No list of ours may run beyond this point. The bound is a guard
+    /// against a device that stopped signalling, not proof of completion.
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            let completed = self.completed();
+            if completed >= self.sent {
+                return;
+            }
+            if Instant::now() >= until {
+                crate::host::fail(format_args!(
+                    "frame generation's fence reached {completed}, not {}, within 2 s; cannot release in-flight resources",
+                    self.sent,
+                ));
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1683,13 +1714,6 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Result<Feature,
                 }
             },
             Generator::Anr => {
-                // A dispatch left over from before the layer's upscaler was
-                // turned off reaches here with nothing initialised: that is
-                // not the provider failing (the first present that can
-                // generate initialises it).
-                if crate::anrfg::max_generated().is_none() {
-                    return Err("ANR frame generation: the provider was not prepared".to_owned());
-                }
                 // The real output is the provider's own, never the picture we
                 // present: a UAV of the same size, format and flags as the
                 // generated ones, made once for the feature.
@@ -1968,7 +1992,7 @@ fn give_up(
 ) {
     let why = why.to_string();
     if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        let named = generator == Generator::Anr || ASKED_GENERATOR.load(Relaxed) != 0;
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
@@ -2156,22 +2180,26 @@ struct Scheduled {
     advance_history: bool,
 }
 
-impl Scheduled {
-    /// A frame shown as the title's alone, with nothing generated and no
-    /// history advanced: a failed evaluation.
-    const FAILED: Scheduled = Scheduled { shown: Shown::Kept, counted: 0, advance_history: false };
-}
-
-/// What a successful frame of `generator` shows: ANR's reset evaluation
-/// only establishes history, so the title's own picture alone; any other
-/// shows its first generated picture and queues the rest of `each` before
-/// the title's own.
-fn schedule(generator: Generator, reset: bool, each: u32) -> Scheduled {
-    if generator == Generator::Anr && reset {
-        Scheduled { shown: Shown::Kept, counted: 0, advance_history: true }
-    } else {
-        Scheduled { shown: Shown::Generated(0), counted: each, advance_history: true }
+/// Schedule the pictures consumed by `present` and the pacer. ANR's
+/// successful resets feed history only; no failed frame advances it.
+fn schedule(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    now: Instant,
+    interval: Duration,
+    generator: Generator,
+    reset: bool,
+    each: u32,
+    succeeded: bool,
+) -> Scheduled {
+    if !succeeded || (generator == Generator::Anr && reset) {
+        return Scheduled { shown: Shown::Kept, counted: 0, advance_history: succeeded };
     }
+    let step = interval / (each + 1);
+    for index in 1..each {
+        waiting.push_back((now + step * index, Shown::Generated(index as usize)));
+    }
+    waiting.push_back((now + step * each, Shown::Kept));
+    Scheduled { shown: Shown::Generated(0), counted: each, advance_history: true }
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2267,16 +2295,16 @@ pub(crate) fn present(
     // provider is initialised once, on the host's device, and the count
     // taken is clamped to the cap it reports before any picture is made
     // for it. Later presents do no filesystem or loader work.
-    if target.0 == Generator::Anr
-        && target.1 != 0
-        && crate::dlss::on()
-        && crate::anrfg::max_generated().is_none()
-    {
-        match crate::anrfg::prepare(&host.device) {
-            Ok(cap) => target.1 = target.1.min(cap.clamp(1, MOST_GENERATED)),
-            Err(why) => {
-                give_up(Generator::Anr, format_args!("{why}"), || None);
-                target = wanted();
+    if target.0 == Generator::Anr && target.1 != 0 {
+        if !crate::dlss::on() {
+            target.1 = 0;
+        } else if crate::anrfg::max_generated().is_none() {
+            match crate::anrfg::prepare(&host.device) {
+                Ok(cap) => target.1 = target.1.min(cap),
+                Err(why) => {
+                    give_up(Generator::Anr, format_args!("{why}"), || None);
+                    target.1 = 0;
+                }
             }
         }
     }
@@ -2317,7 +2345,14 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs.filter(|i| i.anr_recording.is_some() == (generator == Generator::Anr)) else {
+        return aside(p, &NO_INPUTS);
+    };
+    if let Some(recording) = inputs.anr_recording
+        && !host.anr_inputs_ready(recording)
+    {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2407,7 +2442,7 @@ pub(crate) fn present(
     let hudless = if over.is_empty() { hudless } else { None };
     let mut made_new: Option<Arc<Feature>> = None;
     let mut refused: Option<String> = None;
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let ran = p.run(host, CARD_KEPT, inputs.anr_recording, |list, zones| {
         if feature.is_none() {
             match make_feature(list, wanted) {
                 Ok(made) => {
@@ -2415,7 +2450,12 @@ pub(crate) fn present(
                     feature = Some(made.clone());
                     made_new = Some(made);
                 }
-                Err(why) => refused = Some(why),
+                Err(why) => {
+                    refused = Some(why);
+                    if generator == Generator::Anr {
+                        return false;
+                    }
+                }
             }
         }
         // SAFETY: an open list of ours; the title's textures, read where
@@ -2507,13 +2547,23 @@ pub(crate) fn present(
                         }
                     }
                     Of::Anr(anr) => {
+                        // The provider rewrites its private real output on
+                        // every evaluation, including across real frames.
+                        let reuse_real = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    // SAFETY: a borrowed pointer, as in `transition`.
+                                    pResource: std::mem::transmute_copy(anr.real_output()),
+                                }),
+                            },
+                            ..Default::default()
+                        };
                         for index in 1..=each {
-                            // The provider writes its own real output on
-                            // every evaluation: a barrier before its reuse.
-                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                                ..Default::default()
-                            }]);
+                            list.ResourceBarrier(std::slice::from_ref(&reuse_real));
+                            // SAFETY: the map stays in this call. The inputs,
+                            // pictures, feature and matrices are retired
+                            // against the fence if this recording is sent.
                             let result = anr.evaluate(list, |map| write_evaluation(map, &evaluation, index));
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));
@@ -2605,42 +2655,33 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
+        true
     });
+    if let Some(why) = refused {
+        if generator == Generator::Anr {
+            // The provider's failed creation recording was discarded.
+            give_up(Generator::Anr, format_args!("{why}"), || None);
+            return aside(p, failed);
+        }
+        p.refused = Some(wanted);
+    }
+    match ran {
+        Ok(true) => {}
+        Ok(false) => return aside(p, &NO_INPUTS), // The producer could not be confirmed.
+        Err(_) => {
+            give_up(generator, format_args!("a list of ours did not run"), || None);
+            return aside(p, failed);
+        }
+    }
+    let succeeded = feature.is_some() && failure.is_none();
     // What the list names, until it has run.
-    p.retire(Box::new((
-        pictures.clone(),
-        inputs.copies.clone(),
-        feature.clone(),
-        hudless.clone(),
-        boxed,
-    )));
+    p.retire(Box::new((pictures, inputs.copies, feature, hudless, boxed)));
     if let Some(new) = made_new
         && let Some(old) = p.feature.replace(new)
     {
         p.retire(Box::new(old));
     }
-    match refused {
-        Some(why) if generator == Generator::Anr && crate::anrfg::max_generated().is_some() => {
-            // A provider that cannot make its feature fails again: ANR is
-            // given up at once, and the title's frames are presented as
-            // they are.
-            give_up(Generator::Anr, format_args!("{why}"), || None);
-        }
-        Some(_) if generator != Generator::Anr => p.refused = Some(wanted),
-        // ANR with no provider yet: the upscaler's answer left a dispatch
-        // behind, and the next present that can generate initialises it.
-        Some(_) | None => {}
-    }
-    if !ran {
-        // Nothing of ours ran: the caller's copy shows the frame.
-        give_up(
-            generator,
-            format_args!("a list of ours did not run"),
-            || None,
-        );
-        return aside(p, failed);
-    }
-    if feature.is_none() || failure.is_some() {
+    if !succeeded {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; Generator::ALL.len()] =
@@ -2666,46 +2707,24 @@ pub(crate) fn present(
                 );
             }
         }
-        // The title's picture is in ours: shown from there, once, and the
-        // history waits for a frame whose evaluation succeeded.
-        let planned = Scheduled::FAILED;
-        p.anew = !planned.advance_history;
-        p.earlier = planned.advance_history.then_some(view);
-        if generator == Generator::Anr {
-            ANR_SCHEDULED.store(false, Relaxed);
-        }
-        p.show(host, planned.shown);
-        return true;
+    } else {
+        p.failures = 0;
+        RESETS.fetch_add(u64::from(reset), Relaxed);
     }
-    p.failures = 0;
-    RESETS.fetch_add(u64::from(reset), Relaxed);
-    let planned = schedule(generator, reset, each);
+    let planned = schedule(&mut p.waiting, now, p.interval, generator, reset, each, succeeded);
     p.anew = !planned.advance_history;
     p.earlier = planned.advance_history.then_some(view);
-    match planned.shown {
-        Shown::Kept => {
-            // ANR's reset evaluation fed its history and showed the title's
-            // picture alone: nothing generated is counted or queued.
-            ANR_SCHEDULED.store(false, Relaxed);
-            p.show(host, Shown::Kept);
-            return true;
-        }
-        Shown::Generated(_) => {}
+    p.show(host, planned.shown);
+    if generator == Generator::Anr {
+        ANR_SCHEDULED.store(planned.counted != 0, Relaxed);
+    }
+    if planned.counted == 0 {
+        return true;
     }
     GENERATED[generator.index()].fetch_add(u64::from(planned.counted), Relaxed);
-    if generator == Generator::Anr {
-        ANR_SCHEDULED.store(true, Relaxed);
-    }
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, planned.shown);
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (planned.counted + 1);
-    for k in 1..planned.counted {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * planned.counted, Shown::Kept));
+    // The pacer takes the remaining pictures from the queue filled by `schedule`.
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2769,8 +2788,7 @@ fn pacer() {
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
-            // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = p.completed() >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -2869,13 +2887,19 @@ pub(crate) fn report(frames: f64) {
 /// its own and leaves Streamline's DLSS-G off. Streamline says itself what
 /// the card gives.
 pub(crate) fn streamline_requested_count() -> u32 {
-    streamline_count(anr_selected().then_some(ANR_ID), asked())
+    streamline_request().1
+}
+
+/// The ANR selection and DLSS-G count from the same generator snapshot.
+pub(crate) fn streamline_request() -> (bool, u32) {
+    let generator = ASKED_GENERATOR.load(Relaxed);
+    (generator == ANR_ID, streamline_count(generator, asked()))
 }
 
 /// `streamline_requested_count`'s decision on the generator named (its
 /// [`ask_generator`] value) and the count asked.
-fn streamline_count(generator: Option<u32>, asked: u32) -> u32 {
-    if generator == Some(ANR_ID) { 0 } else { asked }
+fn streamline_count(generator: u32, asked: u32) -> u32 {
+    if generator == ANR_ID { 0 } else { asked }
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its
@@ -2903,6 +2927,13 @@ pub(crate) struct ForStreamline {
 /// The view of the last frame given to Streamline, and whether it was the
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+
+/// A Streamline present while ANR is selected cannot use the submitted
+/// inputs or continue the camera history when DLSS-G is selected again.
+pub(crate) fn discard_streamline_inputs() {
+    *held(&SUBMITTED) = None;
+    *held(&SL_EARLIER) = None;
+}
 
 impl View {
     /// No camera record: the camera at the origin looking down its negative
@@ -3092,7 +3123,8 @@ mod card_time_tests {
 #[cfg(test)]
 mod anr_tests {
     use super::{
-        ANR_ID, Generator, Scheduled, Shown, generator_of, reset_frame, schedule, selected_id, streamline_count,
+        ANR_ID, Duration, Generator, Instant, Scheduled, Shown, VecDeque, generator_of, reset_frame, schedule,
+        streamline_count, take_due,
     };
 
     /// ANR is chosen only where it is named: the default and an unknown
@@ -3113,31 +3145,11 @@ mod anr_tests {
         }
     }
 
-    /// The selector the production wiring reads (`selected_id`, which
-    /// `anr_selected` compares with `ANR_ID`) yields the named ANR id, and
-    /// the count Streamline is asked for from it is zero.
     #[test]
-    fn a_named_anr_is_the_id_streamline_sees() {
-        assert_eq!(selected_id(ANR_ID), Some(ANR_ID));
-        assert_eq!(selected_id(0), None);
-        for named in [1, 2, 3, 4] {
-            assert_eq!(selected_id(named), Some(named), "{named}");
-        }
-        assert_eq!(streamline_count(selected_id(ANR_ID), 3), 0);
-        assert_eq!(streamline_count(selected_id(ANR_ID), 0), 0);
-        assert_eq!(streamline_count(selected_id(1), 3), 3);
-        assert_eq!(streamline_count(selected_id(0), 3), 3);
-    }
-
-    /// With ANR selected, Streamline's frame generation is asked for none,
-    /// whatever the count the layer's setting holds; another generator (or
-    /// none named) keeps the count.
-    #[test]
-    fn switching_to_anr_asks_streamline_for_no_generated_frames() {
-        assert_eq!(streamline_count(Some(ANR_ID), 3), 0);
-        assert_eq!(streamline_count(Some(ANR_ID), 0), 0);
-        for generator in [None, Some(1), Some(2), Some(3), Some(4)] {
-            assert_eq!(streamline_count(generator, 3), 3, "{generator:?}");
+    fn switching_to_anr_leaves_other_streamline_requests_unchanged() {
+        assert_eq!(streamline_count(ANR_ID, 3), 0);
+        for generator in 0..ANR_ID {
+            assert_eq!(streamline_count(generator, 3), 3, "{generator}");
         }
     }
 
@@ -3155,11 +3167,11 @@ mod anr_tests {
         assert!(!reset_frame(Generator::Dlss, false, false, true, true), "DLSS on a made feature");
     }
 
-    /// A reset frame on ANR feeds its history and shows the title's own
-    /// picture alone: no generated picture is queued or counted. The values
-    /// asserted are the ones `present` takes from `schedule`.
+    /// A successful reset feeds history without adding anything to the pacer queue.
     #[test]
     fn reset_frames_schedule_no_generated_anr_pictures() {
+        let now = Instant::now();
+        let mut waiting = VecDeque::new();
         for (anew, input_reset, has_earlier, fresh) in [
             (true, false, true, false),
             (false, true, true, false),
@@ -3169,36 +3181,41 @@ mod anr_tests {
             let reset = reset_frame(Generator::Anr, anew, input_reset, has_earlier, fresh);
             assert!(reset, "{anew} {input_reset} {has_earlier} {fresh}");
             assert_eq!(
-                schedule(Generator::Anr, reset, 2),
+                schedule(&mut waiting, now, Duration::from_millis(30), Generator::Anr, reset, 2, true),
                 Scheduled { shown: Shown::Kept, counted: 0, advance_history: true },
             );
+            assert!(waiting.is_empty());
         }
     }
 
-    /// A healthy 3x frame shows its first generated picture, counts the two
-    /// generated pictures and queues them before the title's own, which the
-    /// pacer shows last (`present` reads all three from `schedule`).
+    /// The immediate picture and the pacer's queue together are the 3x sequence.
     #[test]
     fn a_healthy_three_x_anr_frame_generates_two_before_the_titles() {
-        let reset = reset_frame(Generator::Anr, false, false, true, false);
-        assert!(!reset);
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut waiting = VecDeque::new();
         assert_eq!(
-            schedule(Generator::Anr, reset, 2),
+            schedule(&mut waiting, now, Duration::from_millis(30), Generator::Anr, false, 2, true),
             Scheduled { shown: Shown::Generated(0), counted: 2, advance_history: true },
         );
+        assert!(take_due(&mut waiting, at(9)).is_none());
+        assert_eq!(take_due(&mut waiting, at(10)), Some((Shown::Generated(1), 0)));
+        assert!(take_due(&mut waiting, at(19)).is_none());
+        assert_eq!(take_due(&mut waiting, at(20)), Some((Shown::Kept, 0)));
+        assert!(waiting.is_empty());
     }
 
-    /// A failed evaluation is shown as the title's picture alone, counts
-    /// nothing and keeps the history where it was: the exact value
-    /// `present` uses for its failure path.
+    /// A failed evaluation shows the real picture immediately, even on a reset frame.
     #[test]
     fn a_failed_generation_schedules_no_generated_pictures() {
-        assert_eq!(
-            Scheduled::FAILED,
-            Scheduled { shown: Shown::Kept, counted: 0, advance_history: false },
-        );
-        for generator in Generator::ALL {
-            assert_ne!(schedule(generator, false, 2), Scheduled::FAILED, "{generator:?}");
+        let now = Instant::now();
+        let mut waiting = VecDeque::new();
+        for reset in [false, true] {
+            assert_eq!(
+                schedule(&mut waiting, now, Duration::from_millis(30), Generator::Anr, reset, 2, false),
+                Scheduled { shown: Shown::Kept, counted: 0, advance_history: false },
+            );
+            assert!(waiting.is_empty());
         }
     }
 
@@ -3206,8 +3223,9 @@ mod anr_tests {
     #[test]
     fn other_generators_generate_on_reset_frames() {
         for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+            let mut waiting = VecDeque::new();
             assert_eq!(
-                schedule(generator, true, 2),
+                schedule(&mut waiting, Instant::now(), Duration::from_millis(30), generator, true, 2, true),
                 Scheduled { shown: Shown::Generated(0), counted: 2, advance_history: true },
                 "{generator:?}",
             );
