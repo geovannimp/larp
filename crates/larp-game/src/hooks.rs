@@ -338,6 +338,51 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `larp_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1142,8 +1187,18 @@ pub struct Speech {
 ///
 /// Seen on one PC on its first runs, with the default playback device's
 /// spatial sound never set; after it was set once (Windows Sonic for
-/// Headphones, then Off again) the setup succeeded every time. Which call
-/// failed is not known.
+/// Headphones, then Off again) the setup succeeded every time. On 1.0.2.1,
+/// `aud_engine_init_devices_q` (`title+0x43A_EA20`) delegates device setup to
+/// `SpatialAudioInit::init` (`title+0x1E7_F580`), which runs the COM chain
+/// `IMMDevice::Activate(IID_ISpatialAudioClient)` ->
+/// `GetSupportedAudioObjectFormatEnumerator` -> `GetCount` ->
+/// `IsAudioObjectFormatSupported` -> `ActivateSpatialAudioStream`. Virtual
+/// audio routers such as SteelSeries GG Sonar (#2451) or misconfigured
+/// default endpoints (#3044) fail in this chain and return 0.
+/// [`SpatialAudioInit`] (`larp_hle::spatial_fallback`) diagnoses the failing
+/// COM call and recovers via stereo retry or active physical endpoint
+/// fallback; `AudioMixUnlock` remains the last-resort deadlock guard if zero
+/// endpoints on the system support spatial audio.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioMixUnlock {
     /// Offset in the image of the early return's `je rel32` (after the
@@ -1172,6 +1227,31 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+}
+
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`.
+///
+/// Inside `0x1E7_F580`, the title runs:
+/// 1. `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// 2. `ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator`
+/// 3. `IAudioFormatEnumerator::GetCount`
+/// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
+/// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
+///
+/// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
+/// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
+/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
+/// last-resort deadlock guard if no endpoint supports spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
 }
 
 /// The hooks of one build.
@@ -1207,6 +1287,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1256,6 +1340,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1641,6 +1726,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
     }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1955,6 +2061,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2025,5 +2140,31 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else { continue };
+            assert!(
+                (5..=19).contains(&s.init.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.init.entry.len()
+            );
+            assert!(
+                s.init.rip_relative.is_empty(),
+                "spatial_audio_init prologue must have no RIP-relative operands"
+            );
+            assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.spatial_audio_init)
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+        assert_eq!(
+            s.init.entry,
+            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
+        );
+        assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
 }
