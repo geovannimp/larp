@@ -508,6 +508,31 @@ mod tests {
         assert_eq!(list[4].name(), Some("s_endpgm"));
     }
 
+    /// `Instruction::words` holds every dword the decoder read, in order: a
+    /// literal takes a second dword, and [`Words`] keeps both whole (a
+    /// shorter one would change what `fields` and the IR see).
+    #[test]
+    fn words_keep_every_dword_of_each_instruction() {
+        let plain: [u32; 5] = [
+            0xBF85_0002, // s_cbranch_scc1 +2
+            0x0600_0200, // v_add_f32 v0, v0, v1
+            0xBF81_0000, // s_endpgm
+            0x0E00_0200, // v_mul_f32 v0, v0, v1
+            0xBF81_0000, // s_endpgm
+        ];
+        let literal: [u32; 3] = [
+            0x3616_08FF, // v_and_b32 v11, lit(0x0000ffff), v4
+            0x0000_FFFF, // the literal
+            0xBF81_0000, // s_endpgm
+        ];
+        for words in [&plain[..], &literal[..]] {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let list = decode(&code).expect("decode synthetic program");
+            let got: Vec<u32> = list.iter().flat_map(|i| i.words.iter().copied()).collect();
+            assert_eq!(got, words);
+        }
+    }
+
     #[test]
     #[ignore = "benchmark"]
     fn benchmark_decode_and_ir_build() {
