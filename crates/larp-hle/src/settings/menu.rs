@@ -876,9 +876,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
+    opt.save_pick(&mut s.file, to);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
@@ -1344,7 +1342,7 @@ fn show_classic(s: &State) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
-                String::new(),
+                super::fixed_status(o.def.target),
             ),
             _ => {
                 let when = o.when(s.live);
@@ -1368,8 +1366,17 @@ fn show_classic(s: &State) {
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    if matches!(effect_tone, Tone::Fixed) && !state_line.is_empty() {
+        for line in wrap(&state_line, (COLUMNS - 2) as usize) {
+            rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+        }
+        if let Some(note) = &s.menu.note {
+            rows.push(row(Band::Plain, vec![span(1, note.as_str(), Tone::Later)]));
+        }
+    } else {
+        let line = s.menu.note.clone().unwrap_or(state_line);
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    }
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(

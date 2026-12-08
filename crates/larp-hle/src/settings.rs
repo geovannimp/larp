@@ -70,6 +70,13 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
+    /// Change the saved selection with its INI token, not its display text.
+    fn save_pick(&mut self, file: &mut file::File, to: Pick) {
+        self.wanted = to;
+        let value = to.map_or("default", |i| self.def.choices[i].text);
+        file.set(self.def.key, value, self.def.page);
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
@@ -257,6 +264,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -359,6 +367,11 @@ fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    // ANR's name is an acronym: the saved token stays `anr`, the menu shows
+    // `ANR`.
+    if target == Target::FrameGenerator && text.eq_ignore_ascii_case("anr") {
+        return "ANR".to_owned();
+    }
     let key = match text {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
@@ -396,6 +409,15 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// ANR's runtime advice still applies when the environment fixes the choice.
+fn fixed_status(target: Target) -> String {
+    if matches!(target, Target::FrameGenerator | Target::FrameGeneration) && larp_gpu::dlssfg::anr_selected() {
+        ours_status(target)
+    } else {
+        String::new()
     }
 }
 
@@ -1241,5 +1263,91 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    /// A generator option read from a variable of its own, so no other
+    /// test or the user's environment can race it.
+    fn generator_from_env(target: Target, value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_1361_FRAME_GENERATOR";
+        let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only these tests read or write this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn frame_generator_env_takes_anr_by_name_and_number() {
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "anr"),
+            Some(("anr".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, " AnR "),
+            Some(("AnR".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "5"),
+            Some(("5".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "dlss"),
+            Some(("dlss".to_owned(), 1.0))
+        );
+        assert_eq!(generator_from_env(Target::FrameGenerator, "junk"), None);
+        // `5` names a frame generator only; the upscaler takes no such value.
+        assert_eq!(generator_from_env(Target::Upscaler, "5"), None);
+    }
+
+    #[test]
+    fn anr_choice_displays_uppercase_and_saves_lowercase() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::FrameGenerator)
+            .unwrap();
+        let pick = parse(def, "ANR").expect("ANR is a choice");
+        let mut ini = file::File::parse("[picture]\n[untested]\n");
+        let mut opt = Opt {
+            def,
+            wanted: None,
+            running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        opt.save_pick(&mut ini, pick);
+        let text = ini.text();
+        assert_eq!(text, "[picture]\nframe_generator = anr\n[untested]\n");
+        let saved = file::File::parse(&text);
+        let entry = saved.entries().find(|entry| entry.key == def.key).unwrap();
+        opt.running = parse(def, entry.value).expect("the saved token is understood");
+        assert_eq!(opt.written(), Some(5.0));
+        assert_eq!(opt.display_text(opt.running), "ANR");
+    }
+
+    #[test]
+    fn anr_env_wins_over_a_saved_pick() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::FrameGenerator)
+            .unwrap();
+        let saved = file::File::parse("[picture]\nframe_generator = dlss\n");
+        let entry = saved.entries().find(|entry| entry.key == def.key).unwrap();
+        let dlss = parse(def, entry.value).expect("the saved DLSS token is understood");
+        let opt = Opt {
+            def,
+            wanted: dlss,
+            running: dlss,
+            queued: None,
+            title: None,
+            env: Some(("5".to_owned(), 5.0)),
+        };
+        assert_eq!(opt.written(), Some(5.0));
     }
 }
