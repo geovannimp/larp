@@ -11254,7 +11254,15 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
             queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(fence, value)
+            // The list is sent: its fence failing now leaves no way to know when
+            // it is done, and it must not be retired against an earlier fence
+            // or its allocator reused.
+            if let Err(e) = queue.Signal(fence, value) {
+                fail(format_args!(
+                    "frame generation's list was sent but its fence could not be signalled ({e})"
+                ));
+            }
+            Ok(())
         })?;
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())

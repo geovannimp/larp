@@ -171,7 +171,7 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::streamline_requested_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {
