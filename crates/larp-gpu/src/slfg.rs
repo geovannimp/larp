@@ -830,6 +830,16 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
+impl State {
+    fn apply_options(&mut self, on: bool, generated: u32, code: i32) -> bool {
+        if !matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM) {
+            return false;
+        }
+        (self.on, self.generated) = (on, generated);
+        true
+    }
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
@@ -850,29 +860,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     PRESENTS.fetch_add(1, Relaxed);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    if crate::dlssfg::anr_selected() {
-        // ANR paces its own frames through larp's presenter: Streamline's
-        // DLSS-G is asked off before this Present, even where no frame
-        // token is to be had, and stays off while ANR is selected.
-        switch(functions, state, false, 0, size);
-        return;
-    }
-    let wanted = crate::dlssfg::asked_count();
+    let (anr, wanted) = (crate::dlssfg::anr_selected(), crate::dlssfg::asked_count());
+    let Some(token) = present_token(
+        frame,
+        anr,
+        wanted,
+        || {
+            if anr {
+                crate::dlssfg::discard_streamline_inputs();
+            }
+            switch(functions, state, false, 0, size);
+        },
+        |index| frame_token(sl, index),
+    ) else { return };
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
-    if frame == 0 {
-        // Reflex is not active: no frame number, no markers, no generation.
-        if wanted != 0 {
-            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
-        }
-        switch(functions, state, false, wanted, size);
-        return;
-    }
-    let Some(token) = frame_token(sl, index(frame)) else {
-        once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
-        return;
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let tagged = inputs.as_ref().is_some_and(|f| {
@@ -932,6 +934,29 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
 }
 
+/// Request OFF while ANR owns the selection or Reflex is inactive, without
+/// depending on whether Streamline can give us a token.
+fn present_token<T>(
+    frame: u64,
+    anr: bool,
+    wanted: u32,
+    off: impl FnOnce(),
+    lookup: impl FnOnce(u32) -> Option<T>,
+) -> Option<T> {
+    if anr || frame == 0 {
+        if !anr && wanted != 0 {
+            once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+        }
+        off();
+        return None;
+    }
+    let token = lookup(index(frame));
+    if token.is_none() {
+        once!(warn, frame, "Streamline: no frame token");
+    }
+    token
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -977,12 +1002,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+    if state.apply_options(on, generated, code) {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
-        state.on = on;
-        state.generated = generated;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1015,9 +1038,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
-                state.on = true;
-                state.generated = fallback;
+            if state.apply_options(true, fallback, code) {
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1072,11 +1093,13 @@ pub(crate) fn resizing() {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
+        let code = unsafe { set_options(&viewport, &options) };
+        if s.apply_options(false, 0, code) {
+            s.previous_sizes = None;
+            FG_PER.store(1, Relaxed);
+        } else {
+            tracing::warn!(code, result = abi::result_name(code), "Streamline: DLSS-G OFF rejected before resize");
+        }
     }
 }
 
@@ -1133,6 +1156,34 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anr_requests_streamline_off_even_without_a_token() {
+        let mut state = State { on: true, generated: 2, ..State::default() };
+        let mut looked_up = false;
+        let token = present_token(
+            42,
+            true,
+            0,
+            || assert!(state.apply_options(false, 0, abi::RESULT_OK)),
+            |_| {
+                looked_up = true;
+                None::<u32>
+            },
+        );
+        assert_eq!((state.on, state.generated), (false, 0), "DLSS-G must be asked OFF even without a token");
+        assert!(!looked_up, "ANR's OFF must not depend on token lookup");
+        assert_eq!(token, None);
+    }
+
+    #[test]
+    fn rejected_off_leaves_streamline_on_for_the_next_present_to_retry() {
+        let mut state = State { on: true, generated: 2, ..State::default() };
+        assert!(!state.apply_options(false, 0, -1));
+        assert_eq!((state.on, state.generated), (true, 2));
+        assert!(state.apply_options(false, 0, abi::RESULT_OK));
+        assert_eq!((state.on, state.generated), (false, 0));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
