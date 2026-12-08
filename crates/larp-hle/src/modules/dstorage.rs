@@ -1226,42 +1226,26 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
     INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
+        // `decompress_zlib` fills `out` and returns the bytes written; a
+        // stream that ends short of `out` passes (the title's chunks fill it
+        // exactly, and nothing says that is required). An output of no bytes
+        // gets a scratch destination, as the stream's own end is what says
+        // it was empty.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
         let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
+        match state.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            Ok(written) => {
+                tracing::debug!(written, out_len, "dstorage: zlib stream longer than its destination");
+                Err(INVALID_DATA)
             }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
+            Err(error) => {
+                tracing::debug!(?error, "dstorage: zlib stream");
                 Err(INVALID_DATA)
             }
         }
@@ -1412,6 +1396,28 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// The zlib streams the title streams: decoded whole into the exact
+    /// destination, a destination short of the stream refused rather than
+    /// partly filled, a roomy one taking the stream's own length, and
+    /// bytes that are no stream refused.
+    #[test]
+    fn inflate_decodes_zlib_whole_and_refuses_a_short_destination() {
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let data: Vec<u8> = (0..64 * 1024u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let mut z = vec![0u8; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut z).expect("compress");
+        let z = &z[..n];
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(inflate_into(z, &mut out).expect("inflate"), data.len());
+        assert_eq!(out, data);
+        let mut short = vec![0u8; data.len() - 1];
+        assert!(inflate_into(z, &mut short).is_err(), "a short destination is refused");
+        let mut roomy = vec![0u8; data.len() + 4096];
+        assert_eq!(inflate_into(z, &mut roomy).expect("inflate"), data.len());
+        assert_eq!(&roomy[..data.len()], &data[..]);
+        assert!(inflate_into(&[0u8; 8], &mut out).is_err(), "bytes that are no stream are refused");
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
