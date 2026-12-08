@@ -6,8 +6,10 @@
 //! `750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae`) to
 //! `<larp.exe dir>\anr\dlssg\`, renaming **only** `nvngx_dlssg.dll` to
 //! `anr_fg.dll` inside it. Check the archive's digest against the release
-//! before extracting: LARP loads these files as they are, and nothing here
-//! downloads, unzips or searches elsewhere for them.
+//! before extracting: the provider is third-party code. LARP verifies its
+//! Authenticode signature before loading it (the official DLL is EV-signed
+//! by Apex Compute), and nothing here downloads, unzips or searches
+//! elsewhere for it.
 //!
 //! A distinct basename keeps NVIDIA's own NGX lookup, its loaded-version
 //! diagnostic and the built-in MFG module scan away from ANR. This module
@@ -57,6 +59,11 @@ pub(crate) fn provider_path() -> Result<PathBuf, String> {
     let dir = exe
         .parent()
         .ok_or_else(|| "ANR frame generation: the program has no folder".to_owned())?;
+    provider_path_beside(dir)
+}
+
+/// [`provider_path`] beside a given program folder, for the tests.
+fn provider_path_beside(dir: &Path) -> Result<PathBuf, String> {
     let path = dir.join("anr").join("dlssg").join("anr_fg.dll");
     if !path.is_file() {
         return Err(format!(
@@ -157,6 +164,7 @@ fn prepared() -> Result<&'static Provider, String> {
 fn load(device: &ID3D12Device) -> Result<Provider, String> {
     let path = provider_path()?;
     let _held = lock();
+    verify_signature(&path).map_err(|why| format!("ANR frame generation: {why}"))?;
     let module = load_module(&path)?;
     let library = Library(module);
     let init = export::<InitExt>(module, c"NVSDK_NGX_D3D12_Init_Ext")
@@ -249,6 +257,42 @@ fn load_module(path: &Path) -> Result<windows_sys::Win32::Foundation::HMODULE, S
         ));
     }
     Ok(module)
+}
+
+/// Whether the provider file carries a valid Authenticode signature, as
+/// the Streamline interposer's check does (`crate::slfg`). The official
+/// FG-V.B20 DLL is EV-signed by Apex Compute; a file that fails this is
+/// neither loaded nor initialised.
+fn verify_signature(path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Security::WinTrust::*;
+    let file = wide(path);
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: file.as_ptr(),
+        hFile: std::ptr::null_mut(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: filled structures that live through both calls.
+    let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: as above; closes the state the first call opened.
+    unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{} is not validly signed ({code:#x})", path.display()))
+    }
 }
 
 /// The export `name` of `module`, as the header's signature.
@@ -928,5 +972,56 @@ mod tests {
         assert_eq!(cap(map.get_u32(c"DLSSG.MultiFrameCountMax")), 1);
         set_number(this, c"DLSSG.MultiFrameCountMax", 7.0);
         assert_eq!(cap(map.get_u32(c"DLSSG.MultiFrameCountMax")), 5);
+    }
+
+    /// A folder of this test's own, holding no provider.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-anr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        dir
+    }
+
+    #[test]
+    fn a_missing_provider_names_the_fixed_path_and_how_to_install_it() {
+        let dir = scratch("missing");
+        let why = provider_path_beside(&dir).expect_err("no provider there");
+        assert!(
+            why.contains("install Apex ANR FG as anr\\dlssg\\anr_fg.dll beside larp.exe"),
+            "{why}"
+        );
+        assert!(why.contains("anr_fg.dll"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_fixed_provider_location_is_the_only_one_read() {
+        let dir = scratch("present");
+        let anr = dir.join("anr").join("dlssg");
+        std::fs::create_dir_all(&anr).expect("the provider's folder");
+        let dll = anr.join("anr_fg.dll");
+        std::fs::write(&dll, b"not a PE").expect("a placeholder file");
+        assert_eq!(provider_path_beside(&dir).expect("the fixed path"), dll);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_non_pe_provider_file_does_not_load() {
+        let dir = scratch("non-pe");
+        let dll = dir.join("anr_fg.dll");
+        std::fs::write(&dll, b"this is not a PE image").expect("a text file");
+        let why = load_module(&dll).expect_err("a text file is not a DLL");
+        assert!(why.contains("did not load"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unsigned_provider_file_is_refused_before_loading() {
+        let dir = scratch("unsigned");
+        let dll = dir.join("anr_fg.dll");
+        std::fs::write(&dll, b"this file carries no Authenticode signature").expect("a text file");
+        let why = verify_signature(&dll).expect_err("no signature");
+        assert!(why.contains("is not validly signed"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
