@@ -62,17 +62,20 @@ impl Words {
     /// The most dwords an instruction takes.
     pub const MAX: usize = 6;
 
-    /// `words`, at most [`Words::MAX`] of them (`new`'s callers never pass
-    /// more: the decodings below are bounded by the encodings' lengths).
-    pub fn new(words: &[u32]) -> Self {
-        debug_assert!(
-            words.len() <= Self::MAX,
+    /// `words`, at most [`Words::MAX`] of them (every caller is bounded by
+    /// an encoding's length). A longer slice is a caller bug: it panics
+    /// instead of quietly dropping the tail, so a release build cannot turn
+    /// it into a corrupted instruction. The constructor stays inside the
+    /// crate, the only place that encodes instructions.
+    pub(crate) fn new(words: &[u32]) -> Self {
+        let n = words.len();
+        assert!(
+            n <= Self::MAX,
             "an instruction of more than {} dwords",
             Self::MAX
         );
-        let n = words.len().min(Self::MAX);
         let mut data = [0; Self::MAX];
-        data[..n].copy_from_slice(&words[..n]);
+        data[..n].copy_from_slice(words);
         Self { len: n as u8, data }
     }
 }
@@ -531,6 +534,21 @@ mod tests {
             let got: Vec<u32> = list.iter().flat_map(|i| i.words.iter().copied()).collect();
             assert_eq!(got, words);
         }
+    }
+
+    /// The constructor's contract at its bound: the longest encoding fits
+    /// whole, and one dword more is refused rather than truncated.
+    #[test]
+    fn words_hold_the_longest_encoding_whole() {
+        let data = [1, 2, 3, 4, 5, 6];
+        assert_eq!(&*Words::new(&data), &data[..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction of more than 6 dwords")]
+    fn words_refuse_an_overlength_instruction() {
+        let data = [0; Words::MAX + 1];
+        let _ = Words::new(&data);
     }
 
     #[test]
