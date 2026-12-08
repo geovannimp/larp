@@ -277,6 +277,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -414,6 +415,11 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    // ANR's name is an acronym: the saved token stays `anr`, the menu shows
+    // `ANR`.
+    if target == Target::FrameGenerator && text.eq_ignore_ascii_case("anr") {
+        return "ANR".to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -1581,5 +1587,90 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+    }
+
+    /// A generator option read from a variable of its own, so no other
+    /// test or the user's environment can race it.
+    fn generator_from_env(target: Target, value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_1361_FRAME_GENERATOR";
+        let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only these tests read or write this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn frame_generator_env_takes_anr_by_name_and_number() {
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "anr"),
+            Some(("anr".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, " AnR "),
+            Some(("AnR".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "5"),
+            Some(("5".to_owned(), 5.0))
+        );
+        assert_eq!(
+            generator_from_env(Target::FrameGenerator, "dlss"),
+            Some(("dlss".to_owned(), 1.0))
+        );
+        assert_eq!(generator_from_env(Target::FrameGenerator, "junk"), None);
+        // `5` names a frame generator only; the upscaler takes no such value.
+        assert_eq!(generator_from_env(Target::Upscaler, "5"), None);
+    }
+
+    #[test]
+    fn anr_choice_displays_uppercase_and_saves_lowercase() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::FrameGenerator)
+            .unwrap();
+        let anr = def
+            .choices
+            .iter()
+            .position(|c| c.text == "anr")
+            .expect("ANR offers a choice");
+        assert_eq!(def.choices[anr].value, 5.0);
+        let opt = Opt {
+            def,
+            wanted: Some(anr),
+            running: Some(anr),
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert_eq!(opt.display_text(Some(anr)), "ANR");
+    }
+
+    #[test]
+    fn frame_generator_env_wins_over_a_saved_pick() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::FrameGenerator)
+            .unwrap();
+        let dlss = def
+            .choices
+            .iter()
+            .position(|c| c.text == "dlss")
+            .expect("DLSS offers a choice");
+        let opt = Opt {
+            def,
+            wanted: Some(dlss),
+            running: Some(dlss),
+            queued: None,
+            title: None,
+            env: Some(("5".to_owned(), 5.0)),
+        };
+        assert_eq!(opt.written(), Some(5.0));
     }
 }
