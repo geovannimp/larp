@@ -29,6 +29,9 @@ use crate::dlss::{
     ReleaseFeature, result_text, succeeded,
 };
 
+/// The success code the provider expects from a parameter getter.
+const NGX_SUCCESS: u32 = 0x1;
+
 /// `NVSDK_NGX_Result_Fail`, which our map answers for a value it cannot give.
 const NGX_FAIL: u32 = 0xBAD0_0000;
 
@@ -167,9 +170,8 @@ fn load(device: &ID3D12Device) -> Result<Provider, String> {
     // Optional: without it the creation parameters below are all the
     // provider gets, and it reports no cap.
     let populate = export::<PopulateParameters>(module, c"NVSDK_NGX_D3D12_PopulateParameters_Impl").ok();
-    let temp = std::env::temp_dir();
-    let temp = if temp.as_os_str().is_empty() { Path::new(".") } else { temp.as_path() };
-    let temp = wide(temp);
+    let temp = temp_path()
+        .map_err(|e| format!("ANR frame generation: {}: Windows temporary directory lookup failed ({e})", path.display()))?;
     // SAFETY: the provider's export of this signature; the device is the
     // host's live one and the paths live for the call.
     let result = unsafe {
@@ -265,6 +267,20 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
+fn temp_path() -> std::io::Result<[u16; 261]> {
+    // GetTempPathW's maximum size is MAX_PATH + 1, including the NUL.
+    let mut path = [0; 261];
+    // SAFETY: the buffer is writable for its given length.
+    let len = unsafe { windows_sys::Win32::Storage::FileSystem::GetTempPathW(path.len() as u32, path.as_mut_ptr()) };
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len as usize >= path.len() {
+        return Err(std::io::Error::other("the temporary path is too long"));
+    }
+    Ok(path)
+}
+
 /// A provider feature: the map its evaluations write through, its handle,
 /// and the real-output picture of its frame.
 pub(crate) struct Feature {
@@ -357,7 +373,14 @@ impl Feature {
     /// The map's host-owned values (the picture's size and format, and this
     /// feature's real output) are written after `write`, so a scratch value
     /// there cannot displace them.
-    pub(crate) fn evaluate(
+    ///
+    /// # Safety
+    /// `write` must use the map, including any copy or raw pointer derived
+    /// from it, only during the callback while the provider lock is held.
+    /// The list must be open, and the feature and the values referenced
+    /// by the map must live until that recording is discarded or finishes
+    /// on the GPU.
+    pub(crate) unsafe fn evaluate(
         &self,
         list: &ID3D12GraphicsCommandList,
         write: impl FnOnce(Map),
@@ -581,7 +604,7 @@ unsafe fn read_number<T>(
         Some(Value { kind: Kind::Number, number, .. }) => {
             // SAFETY: `out` is the provider's writable pointer.
             unsafe { out.write(convert(number)) };
-            0
+            NGX_SUCCESS
         }
         _ => NGX_FAIL,
     }
@@ -609,7 +632,7 @@ unsafe fn read_pointer(
         {
             // SAFETY: `out` is the provider's writable pointer.
             unsafe { out.write(pointer) };
-            0
+            NGX_SUCCESS
         }
         _ => NGX_FAIL,
     }
@@ -734,6 +757,13 @@ mod tests {
         fn raw(&self) -> *mut Params {
             params_of(&self.0)
         }
+
+        // SAFETY: `F` must be the extern signature at the given ABI slot.
+        unsafe fn slot<F: Copy>(&self, index: usize) -> F {
+            let table = self.0.vtable.cast::<*const c_void>();
+            // SAFETY: this live object's vtable, with the caller's slot and signature.
+            unsafe { std::mem::transmute_copy(&table.add(index).read()) }
+        }
     }
 
     fn set_number(this: *mut Params, name: &CStr, number: f64) {
@@ -744,11 +774,12 @@ mod tests {
     fn numbers_are_read_as_any_number_type() {
         let object = Object::new();
         let this = object.raw();
-        // SAFETY: a live map and NUL-terminated names.
+        // SAFETY: absolute positions matching the Win64 NGX ABI, a live
+        // map and NUL-terminated names.
         unsafe {
-            (VTABLE.set_u32)(this, c"count".as_ptr(), 7);
-            (VTABLE.set_f32)(this, c"half".as_ptr(), 2.5);
-            (VTABLE.set_i32)(this, c"minus".as_ptr(), -3);
+            object.slot::<SetU32>(4)(this, c"count".as_ptr(), 7);
+            object.slot::<SetF32>(6)(this, c"half".as_ptr(), 2.5);
+            object.slot::<SetI32>(3)(this, c"minus".as_ptr(), -3);
         }
         let mut count = 0u32;
         let mut half = 0u32;
@@ -756,10 +787,11 @@ mod tests {
         let mut as_float = 0f32;
         // SAFETY: as above; each out lives for its call.
         unsafe {
-            assert_eq!((VTABLE.get_u32)(this, c"count".as_ptr(), &mut count), 0);
-            assert_eq!((VTABLE.get_f32)(this, c"count".as_ptr(), &mut as_float), 0);
-            assert_eq!((VTABLE.get_u32)(this, c"half".as_ptr(), &mut half), 0);
-            assert_eq!((VTABLE.get_i32)(this, c"minus".as_ptr(), &mut minus), 0);
+            let get_u32 = object.slot::<GetU32>(12);
+            assert_eq!(get_u32(this, c"count".as_ptr(), &mut count), 0x1);
+            assert_eq!(object.slot::<GetF32>(14)(this, c"count".as_ptr(), &mut as_float), 0x1);
+            assert_eq!(get_u32(this, c"half".as_ptr(), &mut half), 0x1);
+            assert_eq!(object.slot::<GetI32>(11)(this, c"minus".as_ptr(), &mut minus), 0x1);
         }
         assert_eq!(count, 7);
         assert_eq!(as_float, 7.0);
@@ -778,7 +810,7 @@ mod tests {
         let mut real: *mut c_void = std::ptr::dangling_mut();
         // SAFETY: as above; `real` lives for the call.
         let result = unsafe { (VTABLE.get_d3d12)(this, c"real".as_ptr(), &mut real) };
-        assert_eq!(result, 0, "an explicitly set null is returned");
+        assert_eq!(result, 0x1, "an explicitly set null is returned");
         assert!(real.is_null());
 
         let mut missing: *mut c_void = std::ptr::dangling_mut();
@@ -789,49 +821,54 @@ mod tests {
     }
 
     #[test]
-    fn a_d3d12_resource_reads_as_void_pointer_and_the_kinds_are_kept() {
+    fn foreign_pointer_slots_keep_resource_kinds_and_return_ngx_success() {
         let object = Object::new();
         let this = object.raw();
-        let resource = 0x1234_5678usize as *mut c_void;
-        // SAFETY: a live map and NUL-terminated names.
+        let d3d12 = 0x1234_5678usize as *mut c_void;
+        let d3d11 = 0x8765_4321usize as *mut c_void;
+        let opaque = std::ptr::dangling_mut();
+        // SAFETY: absolute positions in the Win64 NGX parameter ABI, with
+        // the exact signatures, a live map and NUL-terminated names.
         unsafe {
-            (VTABLE.set_d3d12)(this, c"real".as_ptr(), resource);
-            (VTABLE.set_pointer)(this, c"generic".as_ptr(), resource);
-            (VTABLE.set_u32)(this, c"number".as_ptr(), 1);
+            let set_pointer = object.slot::<SetPointer>(0);
+            let set_d3d12 = object.slot::<SetD3d12>(1);
+            let set_d3d11 = object.slot::<SetD3d11>(2);
+            let get_pointer = object.slot::<GetPointer>(8);
+            let get_d3d12 = object.slot::<GetD3d12>(9);
+            let get_d3d11 = object.slot::<GetD3d11>(10);
+            set_pointer(this, c"opaque".as_ptr(), opaque);
+            set_d3d12(this, c"twelve".as_ptr(), d3d12);
+            set_d3d11(this, c"eleven".as_ptr(), d3d11);
+            for (get, name, expected) in [
+                (get_pointer, c"twelve", d3d12),
+                (get_pointer, c"eleven", d3d11),
+                (get_pointer, c"opaque", opaque),
+                (get_d3d12, c"twelve", d3d12),
+                (get_d3d11, c"eleven", d3d11),
+                (get_d3d12, c"opaque", opaque),
+                (get_d3d11, c"opaque", opaque),
+            ] {
+                let mut out = std::ptr::null_mut();
+                assert_eq!(get(this, name.as_ptr(), &mut out), 0x1);
+                assert_eq!(out, expected);
+            }
+            let mut out = opaque;
+            assert_eq!(get_d3d12(this, c"eleven".as_ptr(), &mut out), NGX_FAIL);
+            assert_eq!(get_d3d11(this, c"twelve".as_ptr(), &mut out), NGX_FAIL);
+            assert_eq!(out, opaque, "wrong resource kinds must not write the out pointer");
         }
-        let mut typed: *mut c_void = std::ptr::null_mut();
-        let mut generic: *mut c_void = std::ptr::null_mut();
-        // SAFETY: as above; each out lives for its call.
-        unsafe {
-            assert_eq!((VTABLE.get_pointer)(this, c"real".as_ptr(), &mut generic), 0);
-            assert_eq!((VTABLE.get_d3d12)(this, c"generic".as_ptr(), &mut typed), 0);
-        }
-        assert_eq!(generic, resource);
-        assert_eq!(typed, resource, "a generic pointer serves a typed get");
 
+        // SAFETY: a live map and NUL-terminated name.
+        unsafe { (VTABLE.set_u32)(this, c"number".as_ptr(), 1) };
         let mut number_for_pointer: *mut c_void = std::ptr::dangling_mut();
         let mut pointer_for_number = 1u32;
         // SAFETY: as above.
         unsafe {
             assert!(!succeeded((VTABLE.get_d3d12)(this, c"number".as_ptr(), &mut number_for_pointer)));
-            assert!(!succeeded((VTABLE.get_u32)(this, c"real".as_ptr(), &mut pointer_for_number)));
+            assert!(!succeeded((VTABLE.get_u32)(this, c"twelve".as_ptr(), &mut pointer_for_number)));
         }
         assert_eq!(number_for_pointer, std::ptr::dangling_mut());
         assert_eq!(pointer_for_number, 1);
-    }
-
-    #[test]
-    fn a_typed_pointer_get_rejects_another_pointer_kind() {
-        let object = Object::new();
-        let this = object.raw();
-        // SAFETY: a live map and a NUL-terminated name.
-        unsafe { (VTABLE.set_d3d11)(this, c"eleven".as_ptr(), std::ptr::dangling_mut()) };
-        let mut twelve: *mut c_void = std::ptr::dangling_mut();
-        // SAFETY: as above.
-        unsafe {
-            assert!(!succeeded((VTABLE.get_d3d12)(this, c"eleven".as_ptr(), &mut twelve)));
-        }
-        assert_eq!(twelve, std::ptr::dangling_mut());
     }
 
     #[test]
@@ -843,7 +880,7 @@ mod tests {
         let mut count = 0u32;
         // SAFETY: as above.
         unsafe {
-            assert_eq!((VTABLE.get_u32)(this, c"count".as_ptr(), &mut count), 0);
+            assert_eq!((VTABLE.get_u32)(this, c"count".as_ptr(), &mut count), 0x1);
             (VTABLE.reset)(this);
         }
         assert_eq!(count, 7);
