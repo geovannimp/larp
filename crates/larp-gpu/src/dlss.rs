@@ -345,7 +345,9 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
-const NGX_VERSION_API: u32 = 0x15;
+pub(crate) const NGX_VERSION_API: u32 = 0x15;
+/// `NVSDK_NGX_Feature_FrameGeneration`: what DLSS-G and ANR's provider make.
+pub(crate) const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
 const DLSS_IS_HDR: i32 = 1 << 0;
@@ -654,10 +656,36 @@ pub(crate) struct Map {
 }
 
 impl Map {
+    /// The map of an object this module (or a module beside it) lays out as
+    /// MSVC lays out a `NVSDK_NGX_Parameter` subclass: its vtable first, the
+    /// overloads in the reverse of their declaration order — `LAYOUTS[0]`.
+    ///
+    /// The map's calls write through the object's second field; only the
+    /// owner of that object knows its type. `msvc` is used with the maps
+    /// `anrfg` keeps.
+    ///
+    /// # Safety
+    /// `params` points at a live object whose first word is a pointer to a
+    /// table matching [`LAYOUTS`]`[0]`, and calls into it are serialized
+    /// (the object is not shared without a lock).
+    pub(crate) unsafe fn msvc(params: *mut Params) -> Map {
+        Map { params, layout: LAYOUTS[0] }
+    }
+
     fn slot(&self, index: usize) -> usize {
         // SAFETY: a live map from the core; its table has 17 entries and
         // every index here is below that.
         unsafe { (*self.params).vtable.add(index).read() }
+    }
+
+    /// Empties the map (`NVSDK_NGX_Parameter::Reset`). The core's maps have
+    /// it at slot 16 whatever the order of their overloads.
+    pub(crate) fn reset(&self) {
+        // SAFETY: the table's entry for `Reset` ([`Layout`]).
+        let f: unsafe extern "C" fn(*mut Params) =
+            unsafe { std::mem::transmute(self.slot(16)) };
+        // SAFETY: a live map.
+        unsafe { f(self.params) };
     }
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
