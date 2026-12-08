@@ -741,9 +741,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    if crate::dlssfg::anr_selected() {
+        // ANR paces its own frames through larp's presenter: Streamline's
+        // DLSS-G is asked off before this Present, even where no frame
+        // token is to be had, and stays off while ANR is selected.
+        switch(functions, state, false, 0, size);
+        return;
+    }
+    let wanted = crate::dlssfg::streamline_requested_count();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
