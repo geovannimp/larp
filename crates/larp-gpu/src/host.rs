@@ -4821,6 +4821,11 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Upload addresses the list filled for root constant views, by
+    /// (title address, bytes): a later bind of the same bytes reuses the
+    /// fill, which reads title memory at submission like the second one
+    /// would.
+    root_fills: FastMap<(usize, usize), u64>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4880,6 +4885,38 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 }
+impl Deferred {
+    /// What a fill of the root constant view at `src` (`len` bytes) left
+    /// where, if this recording already filled those bytes.
+    fn filled_root(&self, src: usize, len: usize) -> Option<u64> {
+        self.root_fills.get(&(src, len)).copied()
+    }
+
+    /// Notes `gpu` as the fill of the root constant view at `src` (`len`
+    /// bytes) ([`Deferred::filled_root`]).
+    fn note_root_fill(&mut self, src: usize, len: usize, gpu: u64) {
+        self.root_fills.insert((src, len), gpu);
+    }
+
+    /// Forgets the fills whose source a title copy of `len` bytes to `dst`
+    /// may have changed.
+    fn copy_wrote(&mut self, dst: usize, len: usize) {
+        self.root_fills.retain(|&(src, size), _| fill_stands(src, size, dst, len));
+    }
+
+    /// Forgets every fill: work that may write any title memory was queued.
+    fn may_write_title(&mut self) {
+        self.root_fills.clear();
+    }
+}
+
+/// Whether a fill of `size` bytes at `src` still shows what a title copy of
+/// `len` bytes to `dst` leaves: the two do not touch.
+fn fill_stands(src: usize, size: usize, dst: usize, len: usize) -> bool {
+    let (from, to) = (src, src.saturating_add(size));
+    let (at, end) = (dst, dst.saturating_add(len));
+    to <= at || end <= from
+}
 
 impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
@@ -4895,6 +4932,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            root_fills,
             textures,
             writes,
             backs,
@@ -4922,6 +4960,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        root_fills.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -12666,6 +12705,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
+        deferred.copy_wrote(dst as usize, len);
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -12809,6 +12849,20 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+    }
+
+    /// The upload address this recording already filled for the root
+    /// constant view at title address `src` (`len` bytes), if any: a bind of
+    /// the same bytes reuses it and queues no second fill (the fill reads
+    /// title memory at submission, so the second would copy the same bytes).
+    pub(crate) fn filled_root(&self, src: *const u8, len: usize) -> Option<u64> {
+        self.deferred().filled_root(src as usize, len)
+    }
+
+    /// Notes `gpu` as the fill of the root constant view at `src` (`len`
+    /// bytes) ([`HostList::filled_root`]).
+    pub(crate) fn note_root_fill(&self, src: *const u8, len: usize, gpu: u64) {
+        self.deferred().note_root_fill(src as usize, len, gpu);
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -13381,6 +13435,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.may_write_title();
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -19410,5 +19465,47 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod root_fill_tests {
+    use super::*;
+
+    #[test]
+    fn fills_are_reused_until_a_title_copy_touches_their_source() {
+        let mut d = Deferred::default();
+        d.note_root_fill(0x1000, 64, 0xAA);
+        assert_eq!(d.filled_root(0x1000, 64), Some(0xAA));
+        // A copy elsewhere keeps it.
+        d.copy_wrote(0x2000, 64);
+        assert_eq!(d.filled_root(0x1000, 64), Some(0xAA));
+        // A copy into its first byte drops it.
+        d.copy_wrote(0x1000, 1);
+        assert_eq!(d.filled_root(0x1000, 64), None);
+        // One into its last byte, and one across it.
+        d.note_root_fill(0x1000, 64, 0xAB);
+        d.copy_wrote(0x103F, 1);
+        assert_eq!(d.filled_root(0x1000, 64), None);
+        d.note_root_fill(0x1000, 64, 0xAC);
+        d.copy_wrote(0x0FF0, 0x20);
+        assert_eq!(d.filled_root(0x1000, 64), None);
+        // A copy that ends exactly where it starts does not.
+        d.note_root_fill(0x1000, 64, 0xAD);
+        d.copy_wrote(0x0FC0, 0x40);
+        assert_eq!(d.filled_root(0x1000, 64), Some(0xAD));
+        // Work that may write any title memory clears them all.
+        d.may_write_title();
+        assert_eq!(d.filled_root(0x1000, 64), None);
+    }
+
+    #[test]
+    fn only_overlapping_ranges_are_forgotten() {
+        assert!(fill_stands(0x100, 16, 0x110, 16));
+        assert!(fill_stands(0x100, 16, 0x00, 0x100));
+        assert!(!fill_stands(0x100, 16, 0x10F, 1));
+        assert!(!fill_stands(0x100, 16, 0x0FF, 2));
+        // Addresses at the end of the space do not wrap into an overlap.
+        assert!(fill_stands(usize::MAX - 3, 4, 0, 4));
     }
 }

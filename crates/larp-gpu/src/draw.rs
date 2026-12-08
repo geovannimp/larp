@@ -1923,8 +1923,12 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
+    if let Some(gpu) = list.filled_root(address as *const u8, len as usize) {
+        return Some(gpu);
+    }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    list.note_root_fill(address as *const u8, len as usize, gpu);
     Some(gpu)
 }
 
