@@ -459,56 +459,15 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
-/// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
-/// truncated, corrupt, under-filled, or oversized streams without eagerly
-/// allocating the full declared size up front.
+/// Inflates a zlib stream that must fill `expected` bytes exactly, rejecting
+/// truncated, corrupt, under-filled, or oversized streams. The declared size
+/// is allocated up front (bounded by `MAX_UNPACKED`), as libdeflate decodes
+/// whole.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut state = zlib_rs::Inflate::new(true, 15);
-    let mut out = Vec::new();
-    let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    loop {
-        if out_pos == expected {
-            let mut extra = [0u8; 1];
-            let status = state
-                .decompress(
-                    &source[in_pos..],
-                    &mut extra,
-                    zlib_rs::InflateFlush::NoFlush,
-                )
-                .ok()?;
-            return (status == zlib_rs::Status::StreamEnd
-                && state.total_out() as usize == expected)
-                .then_some(out);
-        }
-        if out_pos == out.len() {
-            let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
-            } else {
-                out.len().saturating_mul(2).min(expected)
-            };
-            out.resize(next_len, 0);
-        }
-        let status = state
-            .decompress(
-                &source[in_pos..],
-                &mut out[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            )
-            .ok()?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return (next_out == expected).then_some(out);
-            }
-            zlib_rs::Status::Ok if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError => return None,
-        }
-    }
+    let mut out = vec![0u8; expected];
+    let mut decompressor = libdeflater::Decompressor::new();
+    let written = decompressor.zlib_decompress(source, &mut out).ok()?;
+    (written == expected).then_some(out)
 }
 
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {

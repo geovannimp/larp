@@ -36,8 +36,6 @@ blake3 = "1.8.7"
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
-zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 # libdeflate's decompressor (MIT), its C built with the host compiler: the
 # title's streaming chunks, the biggest inflated in one call.
 libdeflater = "1.27.0"
