@@ -38,6 +38,14 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
+/// The CRC-32 of `bytes` (records, payloads and chunks of the store), by
+/// libdeflate's implementation: the one the streaming path decodes with.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = libdeflater::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
 /// `LARP_DSTORAGE_CACHE_CHECK=1`, diagnostics builds: a hit is decoded
 /// as well and the two compared.
 pub(crate) fn check() -> bool {
@@ -315,7 +323,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 len: word(KEY + 12),
                 crc: word(KEY + 16),
             };
-            if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+            if crc32(&record[..INDEX_RECORD - 4]) != own
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
@@ -385,7 +393,7 @@ fn append_entry(
         offset: files.data_end,
         path_len,
         len,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        crc: crc32(bytes),
     };
     if files.data_end.saturating_add(loc.record_len()) > store.cap {
         return Ok(WriteOutcome::OverCap);
@@ -407,7 +415,7 @@ fn append_entry(
     record[KEY + 8..KEY + 12].copy_from_slice(&loc.path_len.to_le_bytes());
     record[KEY + 12..KEY + 16].copy_from_slice(&loc.len.to_le_bytes());
     record[KEY + 16..KEY + 20].copy_from_slice(&loc.crc.to_le_bytes());
-    let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+    let own = crc32(&record[..INDEX_RECORD - 4]);
     record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
 
     if merge {
@@ -715,7 +723,7 @@ impl Wanted<'_> {
             && slice[4..8] == loc.path_len.to_le_bytes()
             && slice[8..RECORD_HEAD] == self.key.0
             && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
+            && crc32(&slice[start..]) == loc.crc;
         if ok {
             Ok(Stored { record, start, end: need })
         } else {
@@ -1011,7 +1019,7 @@ mod tests {
             offset: HEADER,
             path_len: file.path.len() as u32,
             len: payload.len() as u32,
-            crc: zlib_rs::crc32::crc32(0, &payload),
+            crc: crc32(&payload),
         };
         assert!(matches!(wanted.read(&store, dummy_loc), Err(Unread::NoReader)));
 
@@ -1111,7 +1119,7 @@ mod tests {
         for _ in 0..iters {
             let mut record = vec![0u8; need];
             read_all_at(&reader_file, &mut record, loc.offset).unwrap();
-            assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+            assert_eq!(crc32(&record[start..]), loc.crc);
             sink = sink.wrapping_add(u64::from(record[start]));
         }
         let old_read = t0.elapsed();
@@ -1141,7 +1149,7 @@ mod tests {
                     for _ in 0..per_thread {
                         let mut record = vec![0u8; need];
                         read_all_at(&f, &mut record, loc.offset).unwrap();
-                        assert_eq!(zlib_rs::crc32::crc32(0, &record[start..]), loc.crc);
+                        assert_eq!(crc32(&record[start..]), loc.crc);
                         local = local.wrapping_add(u64::from(record[start]));
                     }
                     std::hint::black_box(local);
@@ -1181,7 +1189,7 @@ mod tests {
                     offset: files_old.data_end,
                     path_len: file.path.len() as u32,
                     len: chunk.len() as u32,
-                    crc: zlib_rs::crc32::crc32(0, &chunk),
+                    crc: crc32(&chunk),
                 };
                 let mut head = Vec::with_capacity(RECORD_HEAD + file.path.len());
                 head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
@@ -1194,7 +1202,7 @@ mod tests {
                 for w in [loc.path_len, loc.len, loc.crc] {
                     rec.extend_from_slice(&w.to_le_bytes());
                 }
-                rec.extend_from_slice(&zlib_rs::crc32::crc32(0, &rec).to_le_bytes());
+                rec.extend_from_slice(&crc32(&rec).to_le_bytes());
                 write_all_at(&files_old.data, &head, loc.offset).unwrap();
                 write_all_at(&files_old.data, &chunk, loc.offset + head.len() as u64).unwrap();
                 write_all_at(&files_old.index, &rec, files_old.index_end).unwrap();
