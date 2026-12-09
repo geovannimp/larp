@@ -290,10 +290,14 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         header.extend(h.to_be_bytes());
         header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
         chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
+        let mut compressor =
+            libdeflater::Compressor::new(libdeflater::CompressionLvl::new(3).unwrap_or_default());
+        let mut compressed = vec![0u8; compressor.zlib_compress_bound(raw.len())];
+        let Ok(idat_len) = compressor.zlib_compress(&raw, &mut compressed) else {
+            tracing::warn!(path = %path.display(), "capture: picture not saved (compression failed)");
+            return;
+        };
+        chunk(&mut png, b"IDAT", &compressed[..idat_len]);
         chunk(&mut png, b"IEND", &[]);
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
