@@ -835,6 +835,20 @@ pub(crate) fn report() {
 mod tests {
     use super::*;
 
+    /// The persisted records carry the standard CRC-32, the algorithm the old
+    /// `zlib-rs` wrote: a store from before the switch validates after it. The
+    /// check value and a fixed record's CRC were computed by zlib, not by this
+    /// crate's helper.
+    #[test]
+    fn index_records_carry_the_standard_crc() {
+        // CRC-32/ISO-HDLC check value.
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        // A record's CRC'd bytes as the old store wrote them: 68 bytes of
+        // `i * 7 + 13`, whose zlib crc32 is 0xEFC743C1.
+        let record: Vec<u8> = (0..INDEX_RECORD - 4).map(|i| (i * 7 + 13) as u8).collect();
+        assert_eq!(crc32(&record), 0xEFC7_43C1);
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
