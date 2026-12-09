@@ -30,7 +30,8 @@ impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         // The record states its unpacked size: libdeflate decodes the raw
-        // deflate stream into it whole, no streaming needed.
+        // deflate stream into it whole, no streaming needed. `record` refused
+        // a size over `MAX_UNPACKED`, so this allocation is bounded.
         let mut out = vec![0u8; self.unpacked_size];
         let mut decompressor = libdeflater::Decompressor::new();
         let written = decompressor.deflate_decompress(self.packed, &mut out).ok()?;
