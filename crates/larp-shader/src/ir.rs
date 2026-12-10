@@ -226,15 +226,23 @@ pub(crate) fn build_on(
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
     let mut writes_ieee = false;
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     let mut seen = [0; REGS.div_ceil(64)];
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+    // Instructions come in offset order, so one monotone cursor finds each
+    // one's block: no per-instruction binary search, and the next offset is
+    // read from a peek instead of a materialized `Vec`.
+    let mut block = 0;
+    let mut flows = flows.into_iter();
+    let mut list = list.into_iter().enumerate().peekable();
+    while let Some((n, machine)) = list.next() {
+        let flow = flows.next().expect("one flow per instruction");
+        let next = list.peek().map(|(_, next)| next.offset);
+        while block + 1 < leaders.len() && leaders[block + 1] <= machine.offset {
+            block += 1;
+        }
+        let b = block;
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
