@@ -860,7 +860,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     PRESENTS.fetch_add(1, Relaxed);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let (anr, wanted) = (crate::dlssfg::anr_selected(), crate::dlssfg::asked_count());
+    let (anr, wanted) = crate::dlssfg::streamline_request();
     let Some(token) = present_token(
         frame,
         anr,
