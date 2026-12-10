@@ -7883,6 +7883,36 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `pieces` with its runs joined: consecutive pieces of the same shadow
+/// whose card ranges touch and whose places in the fetch buffer do too
+/// become one (`CopyBufferRegion` of the joined span copies exactly both).
+fn merge_pieces(
+    pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> {
+    let mut merged: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> =
+        Vec::with_capacity(pieces.len());
+    for (shadow, lo, hi, at) in pieces {
+        let joins = merged.last().is_some_and(|last| {
+            runs_join(
+                (std::sync::Arc::as_ptr(&last.0) as usize, last.1, last.2, last.3),
+                (std::sync::Arc::as_ptr(shadow) as usize, *lo, *hi, *at),
+            )
+        });
+        match merged.last_mut() {
+            Some(last) if joins => last.2 = *hi,
+            _ => merged.push((shadow.clone(), *lo, *hi, *at)),
+        }
+    }
+    merged
+}
+
+/// Whether `next` ((shadow, lo, hi, place in the fetch buffer)) continues
+/// `last`: the same shadow, its card range starting where the last ended,
+/// and its place in the fetch buffer right after the last's.
+fn runs_join(last: (usize, usize, usize, u64), next: (usize, usize, usize, u64)) -> bool {
+    last.0 == next.0 && last.2 == next.1 && last.3 + (last.2 - last.1) as u64 == next.3
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -9339,11 +9369,14 @@ impl Host {
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
-                        for &(a, b) in ranges {
+                        // Ranges that touch or overlap go in one copy: one
+                        // command instead of one each, the same bytes.
+                        let merged = crate::shadow::merged_ranges(ranges);
+                        for &(a, b) in &merged {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[1].fetch_add(merged.len() as u64, Ordering::Relaxed);
                     };
                     // All copies first, then one barrier, then all passes.
                     let mut barriers = Vec::new();
@@ -9812,11 +9845,15 @@ impl Host {
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
+        // Pieces that follow one another in the same shadow and in the
+        // destination (one range's, flagged together) go down in one copy:
+        // one command instead of one each, the same bytes.
+        let merged = merge_pieces(&pieces);
         let ran = unsafe {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in &pieces {
+                for (shadow, lo, hi, at) in &merged {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
@@ -19927,5 +19964,20 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod merge_pieces_tests {
+    use super::runs_join;
+
+    #[test]
+    fn runs_join_only_continues_the_same_shadow_and_both_spans() {
+        let a = (7, 100, 164, 0);
+        assert!(runs_join(a, (7, 164, 228, 64)));
+        assert!(!runs_join(a, (8, 164, 228, 64))); // another shadow
+        assert!(!runs_join(a, (7, 168, 228, 64))); // a gap in card memory
+        assert!(!runs_join(a, (7, 164, 228, 72))); // a gap in the fetch buffer
+        assert!(runs_join((7, 0, 4, 0), (7, 4, 8, 4)));
     }
 }

@@ -268,6 +268,22 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// `ranges` sorted, with ranges that touch or overlap joined: one
+/// `CopyBufferRegion` over the joined span copies exactly the bytes of all
+/// of them (a gap is never crossed: only `a <= last end` joins).
+pub(crate) fn merged_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    out.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+    for (a, b) in out {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -5073,6 +5089,19 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merged_ranges_join_only_touching_or_overlapping_spans() {
+        use super::merged_ranges;
+        assert_eq!(merged_ranges(&[]), Vec::<(usize, usize)>::new());
+        assert_eq!(merged_ranges(&[(8, 12)]), vec![(8, 12)]);
+        // Unsorted, touching, overlapping and empty ranges.
+        assert_eq!(
+            merged_ranges(&[(40, 48), (8, 12), (12, 20), (18, 24), (100, 100), (96, 100)]),
+            vec![(8, 24), (40, 48), (96, 100)]
+        );
+        // A gap is not crossed.
+        assert_eq!(merged_ranges(&[(0, 4), (5, 8)]), vec![(0, 4), (5, 8)]);
+    }
     use super::*;
 
     #[test]
