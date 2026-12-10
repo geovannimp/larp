@@ -2201,6 +2201,11 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+    // Most programs (straight-line code and the benchmark's) have no phis at
+    // all: the replacement table and the operand walk would be no-ops.
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return;
+    }
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
     let find = |replaced: &[Value], mut v: Value| {
         while replaced[v.0 as usize] != v {
@@ -2208,6 +2213,7 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
         }
         v
     };
+    let mut removed = false;
     let mut changed = true;
     while changed {
         changed = false;
@@ -2226,10 +2232,14 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
                 }
                 let Some(v) = only else { return true };
                 replaced[phi.value.0 as usize] = v;
+                removed = true;
                 changed = true;
                 false
             });
         }
+    }
+    if !removed {
+        return;
     }
     for block in blocks {
         for phi in &mut block.phis {
