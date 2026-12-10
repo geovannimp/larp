@@ -239,6 +239,7 @@ fn not_prepared(generator: Generator) -> String {
         Generator::Fsr => Some(crate::dlss::FSR),
         Generator::Ditto => Some(crate::dlss::DITTO),
         Generator::Mvfg => None,
+        Generator::Anr => None,
     };
     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
 }
