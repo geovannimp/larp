@@ -3,3 +3,14 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate-sys 1.27.0 compiles libdeflate 1.27, whose `lib_common.h` takes
+# `<stdatomic.h>` unless `__STDC_NO_ATOMICS__` is defined; MSVC only exposes
+# that header in C11 mode. libdeflate's own fallback for compilers without C11
+# atomics is the `volatile` path this define selects, so the build needs no
+# `/std:c11` and no MSVC version beyond the 16.8 libdeflate already requires.
+# Cargo and `cc` expose no per-crate flag (only `CFLAGS`/`CFLAGS_<target>`),
+# and the define is inert elsewhere: mimalloc's C sources take their
+# `_MSC_VER` atomics branch without reading it. `force` keeps a caller's
+# environment from dropping it; the underscored spelling is left to
+# `cargo xwin`, which puts its SDK include paths there.
+CFLAGS_x86_64-pc-windows-msvc = { value = "-D__STDC_NO_ATOMICS__", force = true }
