@@ -460,6 +460,7 @@ impl Module {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
+        let mut used_funcs: Vec<bool> = Vec::new();
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
@@ -478,7 +479,7 @@ impl Module {
                     if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
-                        reached = Some(self.drop_dead_insts(effects));
+                        reached = Some(self.drop_dead_insts(effects, &mut used_funcs));
                         dead_clean = true;
                     }
                     let simplified = self.simplify_cfg(reached);
@@ -497,9 +498,9 @@ impl Module {
         if passes & DEAD != 0 {
             if !dead_clean {
                 let effects = effects.as_deref().expect("effects computed");
-                self.drop_dead_insts(effects);
+                self.drop_dead_insts(effects, &mut used_funcs);
             }
-            self.drop_unused_functions();
+            self.drop_unused_functions(used_funcs);
             self.drop_unused_tables();
         }
     }
@@ -1733,7 +1734,9 @@ impl Module {
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+    fn drop_dead_insts(&mut self, effects: &[Effect], used_funcs: &mut Vec<bool>) -> Vec<bool> {
+        used_funcs.clear();
+        used_funcs.extend(self.funcs.iter().map(|f| f.body));
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1758,7 +1761,12 @@ impl Module {
                 mark(&mut live, &mut work, c);
             }
         }
+        // Called functions are noted on the way (every live instruction is
+        // popped once): the unused-declaration pass needs no scan of its own.
         while let Some(i) = work.pop() {
+            if let Op::Call(f, _) = self.insts[i as usize].op {
+                used_funcs[f as usize] = true;
+            }
             for_each_operand(&self.insts[i as usize].op, |v| {
                 mark(&mut live, &mut work, v)
             });
@@ -2128,15 +2136,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
-        let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                if let Op::Call(f, _) = self.insts[i as usize].op {
-                    used[f as usize] = true;
-                }
-            }
-        }
+    fn drop_unused_functions(&mut self, mut used: Vec<bool>) {
         for md in &self.mds {
             if let MdDef::Value(_, V::Func(f)) = md {
                 used[*f as usize] = true;
