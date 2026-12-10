@@ -9384,7 +9384,11 @@ impl Host {
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            // Adjacent runs go in one dispatch: the same
+                            // pieces hashed, one command instead of two.
+                            crate::shadow::merge_card_runs(
+                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect(),
+                            )
                         };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);

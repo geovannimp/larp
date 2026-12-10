@@ -490,6 +490,27 @@ pub(crate) struct CardSpan {
     pub(crate) skew: u32,
 }
 
+/// `runs` with spans that continue one another joined: the same skew and
+/// each starting at the piece the last ended on (one range's runs, or
+/// adjacent ranges'). The compare pass hashes exactly the same pieces in
+/// one dispatch instead of two.
+pub(crate) fn merge_card_runs(runs: Vec<CardSpan>) -> Vec<CardSpan> {
+    let mut spans: Vec<CardSpan> = runs.into_iter().filter(|s| s.pieces > 0).collect();
+    spans.sort_unstable_by_key(|s| s.first);
+    let mut out: Vec<CardSpan> = Vec::with_capacity(spans.len());
+    for s in spans {
+        match out.last_mut() {
+            Some(last) if last.skew == s.skew && last.first + last.pieces == s.first => {
+                last.pieces += s.pieces;
+                last.from = last.from.min(s.from);
+                last.to = last.to.max(s.to);
+            }
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
 /// memory from `start` on.
 fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
@@ -5073,6 +5094,26 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merge_card_runs_joins_only_continuing_spans_of_one_skew() {
+        use super::{CardSpan, merge_card_runs};
+        let span = |first: u32, pieces: u32, skew: u32| CardSpan {
+            from: first * 65536,
+            to: (first + pieces) * 65536,
+            first,
+            pieces,
+            skew,
+        };
+        // Two adjacent runs of one range, out of order: one dispatch.
+        let merged = merge_card_runs(vec![span(4, 2, 7), span(6, 1, 7)]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!((merged[0].first, merged[0].pieces), (4, 3));
+        // A gap, another skew and an empty run stay apart.
+        assert_eq!(merge_card_runs(vec![span(4, 1, 7), span(6, 1, 7)]).len(), 2);
+        assert_eq!(merge_card_runs(vec![span(4, 1, 7), span(5, 1, 8)]).len(), 2);
+        assert_eq!(merge_card_runs(vec![span(4, 1, 7), span(5, 0, 7)]).len(), 1);
+    }
+
     use super::*;
 
     #[test]
