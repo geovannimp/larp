@@ -97,7 +97,7 @@ enum Lookup {
     /// Identical earlier instruction already present in the set.
     Hit(V),
     /// Newly inserted with this hash (pass `(hash, inst_idx)` to [`InstSet::remove`]).
-    Inserted(u64),
+    Inserted(u32),
     /// Instruction kind is not value-numbered (Phi, Store, AtomicRmw, CmpXchg).
     Unkeyable,
 }
@@ -107,7 +107,11 @@ enum Lookup {
 /// deletion (zero tombstones, zero `Key`/`Vec<V>` heap allocations).
 #[derive(Default)]
 struct InstSet {
-    slots: Vec<(u64, u32)>,
+    /// `(hash's low 32 bits, instruction index)`; a hit is confirmed by
+    /// [`inst_key_eq`], so the shortened hash only costs a rare compare.
+    /// 8 bytes a slot: the set of a big function is walked per instruction
+    /// and the walk is memory-bound.
+    slots: Vec<(u32, u32)>,
     len: usize,
 }
 
@@ -211,7 +215,7 @@ impl InstSet {
     fn grow(&mut self) {
         let new_cap = (self.slots.len() * 2).max(16);
         let mask = new_cap - 1;
-        let mut next = vec![(0u64, EMPTY_SLOT); new_cap];
+        let mut next = vec![(0u32, EMPTY_SLOT); new_cap];
         for &(h, cur) in &self.slots {
             if cur == EMPTY_SLOT {
                 continue;
@@ -226,7 +230,7 @@ impl InstSet {
     }
 
     fn get_or_insert(&mut self, insts: &[Inst], types: &[TypeDef], i: u32) -> Lookup {
-        let Some(hash) = inst_key_hash(insts, types, i) else {
+        let Some(hash) = inst_key_hash(insts, types, i).map(|h| h as u32) else {
             return Lookup::Unkeyable;
         };
         if !self.slots.is_empty() {
@@ -259,7 +263,7 @@ impl InstSet {
         Lookup::Inserted(hash)
     }
 
-    fn remove(&mut self, hash: u64, i: u32) {
+    fn remove(&mut self, hash: u32, i: u32) {
         if self.slots.is_empty() {
             return;
         }
@@ -1100,7 +1104,7 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known = InstSet::default();
-        let mut known_undo: Vec<(u64, u32)> = Vec::new();
+        let mut known_undo: Vec<(u32, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
@@ -2252,7 +2256,7 @@ mod tests {
 
         let mut set = InstSet::default();
         let mut ref_map: HashMap<RefKey, V> = HashMap::new();
-        let mut active: Vec<(u64, u32, RefKey)> = Vec::new();
+        let mut active: Vec<(u32, u32, RefKey)> = Vec::new();
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             rng ^= rng << 13;
