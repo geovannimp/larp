@@ -759,12 +759,8 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_decode_and_ir_build() {
-        use std::time::Instant;
-        // 2,000-instruction synthetic GFX10 program (v_add_f32 / v_mul_f32 / v_cvt_f32_u32 + s_endpgm).
-        let n = 2_000usize;
+    /// The benchmark program: `n` VOP2/VOP1 instructions and `s_endpgm`.
+    fn benchmark_program(n: usize) -> Vec<u8> {
         let mut words = Vec::with_capacity(n + 1);
         for i in 0..n {
             let dst = (i % 32) as u32;
@@ -778,7 +774,35 @@ mod tests {
             words.push(w);
         }
         words.push(0xBF81_0000); // s_endpgm
-        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_decode_only() {
+        use std::time::Instant;
+        let n = 2_000usize;
+        let code = benchmark_program(n);
+        let iters = 200usize;
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        for _ in 0..iters {
+            count += decode(&code).expect("decode").len();
+        }
+        let dt = t0.elapsed();
+        std::hint::black_box(count);
+        eprintln!(
+            "gfx10::decode ({iters} x {n} insts): {:.2} us/shader",
+            dt.as_secs_f64() * 1e6 / iters as f64,
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_decode_and_ir_build() {
+        use std::time::Instant;
+        let n = 2_000usize;
+        let code = benchmark_program(n);
 
         let iters = 200usize;
         let t0 = Instant::now();
