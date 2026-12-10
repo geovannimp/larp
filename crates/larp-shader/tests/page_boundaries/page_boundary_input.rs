@@ -43,9 +43,12 @@ pub(crate) fn boundary_container(
     fssm.extend(0x101_u32.to_le_bytes());
     fssm.extend((payload.len() as u64).to_le_bytes());
     fssm.extend(payload);
-    let mut compressed = vec![0; zlib_rs::compress_bound(fssm.len())];
-    let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
-    assert_eq!(status, zlib_rs::ReturnCode::Ok);
+    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+    let mut compressed = vec![0; compressor.zlib_compress_bound(fssm.len())];
+    let Ok(packed_len) = compressor.zlib_compress(&fssm, &mut compressed) else {
+        panic!("compress the fixture payload");
+    };
+    let packed = &compressed[..packed_len];
 
     const DXIL_PART: usize = 36;
     const PART_DATA: usize = DXIL_PART + 8;
