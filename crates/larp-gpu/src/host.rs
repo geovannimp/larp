@@ -15473,6 +15473,38 @@ impl PresentAttempt {
     }
 }
 
+/// Whether the proxy Present may be made after the SDK was asked to name the
+/// frame. A refused present id skips the DXGI Present outright.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyPresent {
+    Make,
+    Skip,
+}
+
+fn proxy_present(started: bool) -> ProxyPresent {
+    if started { ProxyPresent::Make } else { ProxyPresent::Skip }
+}
+
+/// Whether a native chain may not replace the presenter yet: a retiring
+/// proxy or a format it does not present is torn down first, and teardown
+/// failures keep the presenter.
+fn xefg_must_retire(retiring: bool, unsupported: bool) -> bool {
+    unsupported || retiring
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_refused_present_id_never_presents_and_retires_before_native() {
+    // A marker / SetPresentId refusal makes the proxy Present be skipped...
+    assert_eq!(proxy_present(false), ProxyPresent::Skip);
+    assert_eq!(proxy_present(true), ProxyPresent::Make);
+    // ...and a proxy that had to retire is never replaced by a native chain
+    // until its teardown completed; an unsupported output likewise.
+    assert!(xefg_must_retire(true, false));
+    assert!(xefg_must_retire(false, true));
+    assert!(!xefg_must_retire(false, false));
+}
+
 /// What [`Host::submit`] did.
 enum SubmitOutcome<'a> {
     /// Sent ahead and not waited for.
@@ -18260,10 +18292,12 @@ impl Host {
         if unsupported {
             crate::xefg::refuse_run("the output format is not one XeSS Frame Generation presents");
         }
-        let must_retire = unsupported
-            || presenter
+        let must_retire = xefg_must_retire(
+            presenter
                 .as_ref()
-                .is_some_and(|p| p.xefg.as_ref().is_some_and(|xefg| xefg.retiring()));
+                .is_some_and(|p| p.xefg.as_ref().is_some_and(|xefg| xefg.retiring())),
+            unsupported,
+        );
         if must_retire {
             retire_presenter(&mut presenter, |p| {
                 if let Some(xefg) = p.xefg.as_mut() {
@@ -18530,15 +18564,23 @@ impl Host {
             if gate == crate::xefg::PresentGate::Presenting {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                let mut proxy_presented = true;
                 if let Some(xefg) = p.xefg.as_mut() {
                     // PresentStart/SetPresentId stand immediately before
                     // the actual Present; PresentEnd immediately after.
                     let id = xell.map(crate::reflex::XellFrame::id);
-                    xefg.present_starting(id);
-                    let result = self.present_swap_chain_xefg(swap_chain);
-                    let generated = xefg.presented(result == windows::Win32::Foundation::S_OK, id);
-                    crate::overlay::perf::presented_many(u64::from(generated));
-                    presented(result);
+                    if proxy_present(xefg.present_starting(id)) == ProxyPresent::Make {
+                        let result = self.present_swap_chain_xefg(swap_chain);
+                        let generated = xefg.presented(result == windows::Win32::Foundation::S_OK, id);
+                        crate::overlay::perf::presented_many(u64::from(generated));
+                        presented(result);
+                    } else {
+                        // The SDK refused to name this frame: no DXGI
+                        // Present through the proxy now. The proxy is
+                        // retained; the top-of-present gate retires it (if
+                        // terminal) before native presentation returns.
+                        proxy_presented = false;
+                    }
                 } else {
                     if streamline {
                         crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
@@ -18548,7 +18590,7 @@ impl Host {
                         crate::slfg::after_present();
                     }
                 }
-                if flown != 0 {
+                if proxy_presented && flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
