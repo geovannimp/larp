@@ -289,6 +289,67 @@ fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
     assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
 }
 
+/// `v_add_f32 vdst, vsrc1, vsrc0` (VOP2).
+fn v_add_f32(dst: u32, src1: u32, src0: u32) -> u32 {
+    (0x03 << 25) | (dst << 17) | (src1 << 9) | src0
+}
+
+/// `v_mul_f32 vdst, vsrc1, vsrc0` (VOP2).
+fn v_mul_f32(dst: u32, src1: u32, src0: u32) -> u32 {
+    (0x08 << 25) | (dst << 17) | (src1 << 9) | src0
+}
+
+/// `v_movrels_b32 vdst, vsrc0` (VOP1): reads `vsrc0` up to the program's VGPR
+/// count and M0.
+fn v_movrels_b32(dst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (0x43 << 9) | (dst << 17) | src0
+}
+
+/// `v_swap_b32 vdst, vsrc0` (VOP1).
+fn v_swap_b32(dst: u32, src0: u32) -> u32 {
+    0x7E00_0000 | (0x65 << 9) | (dst << 17) | src0
+}
+
+/// Register effects feed `Inst::read`/`Inst::write` and `operand_reads`: a
+/// read's first mention wins, writes keep their order, and the old value of a
+/// vector destination comes after the operands and the implicit EXEC read.
+#[test]
+fn register_effects_keep_first_read_order_and_write_order() {
+    let v = |n: u8| 256 + u32::from(n);
+    // The same register three times, and its old value because lanes disabled
+    // in EXEC keep it; wave64 reads both EXEC dwords.
+    let p = built_on(&[v_mul_f32(1, v(1), v(1))], true, false);
+    let inst = &p.blocks[0].insts[0];
+    assert_eq!(regs(&inst.reads), [Reg::V(1), Reg::S(EXEC), Reg::S(EXEC + 1)]);
+    assert_eq!(regs(&inst.writes), [Reg::V(1)]);
+
+    // Ordinary ALU: operands, then EXEC, then the destination's old value.
+    let p = built_on(&[v_add_f32(1, v(2), v(3))], false, false);
+    let inst = &p.blocks[0].insts[0];
+    // (src0 is encoded in the low bits, so it comes before src1)
+    assert_eq!(regs(&inst.reads), [Reg::V(3), Reg::V(2), Reg::S(EXEC), Reg::V(1)]);
+    assert_eq!(regs(&inst.writes), [Reg::V(1)]);
+
+    // A swap reads its source and its destination and writes both, in that
+    // order.
+    let p = built_on(&[v_swap_b32(1, v(2))], false, false);
+    let inst = &p.blocks[0].insts[0];
+    assert_eq!(regs(&inst.reads), [Reg::V(2), Reg::V(1), Reg::S(EXEC)]);
+    assert_eq!(regs(&inst.writes), [Reg::V(1), Reg::V(2)]);
+}
+
+/// M0-relative access reads its whole possible range, then M0, then EXEC; the
+/// destination is written alone.
+#[test]
+fn relative_vgpr_access_reads_its_range_before_m0_and_exec() {
+    let p = built_on(&[v_movrels_b32(1, 256 + 2)], true, false);
+    let inst = &p.blocks[0].insts[0];
+    let mut expected: Vec<Reg> = (2..16).map(Reg::V).collect();
+    expected.extend([Reg::S(M0), Reg::S(EXEC), Reg::S(EXEC + 1), Reg::V(1)]);
+    assert_eq!(regs(&inst.reads), expected);
+    assert_eq!(regs(&inst.writes), [Reg::V(1)]);
+}
+
 /// What `p` is to everything after `build`: each block's exit and its instructions, by name,
 /// machine offset, and the registers read and written.
 fn shape(p: &Program) -> Vec<String> {

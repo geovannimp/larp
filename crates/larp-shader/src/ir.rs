@@ -226,12 +226,23 @@ pub(crate) fn build_on(
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
     let mut writes_ieee = false;
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let mut seen = [0; REGS.div_ceil(64)];
+    // Instructions come in offset order, so one monotone cursor finds each
+    // one's block: no per-instruction binary search, and the next offset is
+    // read from a peek instead of a materialized `Vec`.
+    let mut block = 0;
+    let mut flows = flows.into_iter();
+    let mut list = list.into_iter().enumerate().peekable();
+    while let Some((n, machine)) = list.next() {
+        let flow = flows.next().expect("one flow per instruction");
+        let next = list.peek().map(|(_, next)| next.offset);
+        while block + 1 < leaders.len() && leaders[block + 1] <= machine.offset {
+            block += 1;
+        }
+        let b = block;
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -259,20 +270,23 @@ pub(crate) fn build_on(
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        if effects_into(
+            &machine, &fields, name, lanes, vgprs, &mut reads, &mut writes, &mut seen,
+        )? {
             writes_ieee |= writes.last() == Some(&Reg::ModeIeee);
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-                if !reads.contains(w) {
+                if !contains(&seen, *w) {
+                    insert(&mut seen, *w);
                     reads.push(*w);
                 }
             }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+            let unset = |regs: &[Reg]| regs.iter().map(|r| (*r, NONE)).collect();
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads: unset(reads),
-                writes: unset(writes),
+                reads: unset(&reads),
+                writes: unset(&writes),
             });
         }
     }
@@ -2195,6 +2209,11 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// Phis are placed for every live register at every join; those whose
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
+    // Most programs (straight-line code and the benchmark's) have no phis at
+    // all: the replacement table and the operand walk would be no-ops.
+    if blocks.iter().all(|b| b.phis.is_empty()) {
+        return;
+    }
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
     let find = |replaced: &[Value], mut v: Value| {
         while replaced[v.0 as usize] != v {
@@ -2202,6 +2221,7 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
         }
         v
     };
+    let mut removed = false;
     let mut changed = true;
     while changed {
         changed = false;
@@ -2220,10 +2240,14 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
                 }
                 let Some(v) = only else { return true };
                 replaced[phi.value.0 as usize] = v;
+                removed = true;
                 changed = true;
                 false
             });
         }
+    }
+    if !removed {
+        return;
     }
     for block in blocks {
         for phi in &mut block.phis {
@@ -2287,15 +2311,39 @@ fn effects(
     lanes: u8,
     vgprs: u16,
 ) -> Result<Option<Effects>, ShaderError> {
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    let mut seen = [0; REGS.div_ceil(64)];
+    Ok(effects_into(
+        inst, fields, name, lanes, vgprs, &mut reads, &mut writes, &mut seen,
+    )?
+    .then_some((reads, writes)))
+}
+
+/// [`effects`] into caller-owned scratch: `reads`/`writes` are cleared, filled,
+/// and `reads` deduplicated in first-use order with `seen` (which is left
+/// holding every read). Says whether the IR keeps the instruction.
+fn effects_into(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    reads: &mut Vec<Reg>,
+    writes: &mut Vec<Reg>,
+    seen: &mut RegSet,
+) -> Result<bool, ShaderError> {
+    reads.clear();
+    writes.clear();
+    seen.fill(0);
     if DROPPED.contains(&name) {
-        return Ok(None);
+        return Ok(false);
     }
+    let (r, w) = (reads, writes);
     let unsupported = || ShaderError::Unsupported {
         offset: inst.offset,
         what: name,
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
-    let (mut r, mut w) = (Vec::new(), Vec::new());
     // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
     let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
@@ -2317,16 +2365,16 @@ fn effects(
                 return Err(unsupported());
             }
             for s in src {
-                regs(s, &mut r)?;
+                regs(s, &mut *r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut *w)?;
                 // These change (or may keep) the destination's old value.
                 if name.starts_with("s_bitset")
                     || name.starts_with("s_cmov")
                     || matches!(name, "s_addk_i32" | "s_mulk_i32")
                 {
-                    regs(d, &mut r)?;
+                    regs(d, &mut *r)?;
                 }
             }
             if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
@@ -2378,19 +2426,19 @@ fn effects(
             ..
         } => match name {
             "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
+                regs(data.as_ref().ok_or_else(unsupported)?, &mut *w)?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
+                regs(base, &mut *r)?;
+                regs(soffset, &mut *r)?;
                 let data = data.as_ref().ok_or_else(unsupported)?;
                 regs(
                     data,
                     if name.contains("_load_") {
-                        &mut w
+                        &mut *w
                     } else {
-                        &mut r
+                        &mut *r
                     },
                 )?;
             }
@@ -2416,9 +2464,9 @@ fn effects(
             };
             for (i, s) in v.src.iter().enumerate() {
                 if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
+                    indexed(s, &mut *r)?;
                 } else {
-                    regs(s, &mut r)?;
+                    regs(s, &mut *r)?;
                 }
             }
             // GFX10 compares into EXEC write nothing else.
@@ -2426,25 +2474,25 @@ fn effects(
                 w.extend(mask(EXEC));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
-                    indexed(d, &mut w)?;
+                    indexed(d, &mut *w)?;
                 } else {
-                    regs(d, &mut w)?;
+                    regs(d, &mut *w)?;
                 }
             }
             if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
+                regs(c, &mut *w)?;
             }
             match name {
                 "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
+                    regs(&v.src[0], &mut *w)?;
                     if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                        regs(d, &mut *r)?;
                     }
                 }
                 "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
+                    indexed(&v.src[0], &mut *w)?;
                     if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
+                        indexed(d, &mut *r)?;
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
@@ -2455,9 +2503,9 @@ fn effects(
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
+            regs(src, &mut *r)?;
             r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            regs(dst, &mut *w)?;
         }
         Fields::Ds {
             dst,
@@ -2467,10 +2515,10 @@ fn effects(
             ..
         } => {
             for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
+                regs(o, &mut *r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut *w)?;
             }
             if *gds
                 || name.starts_with("ds_gws")
@@ -2492,24 +2540,24 @@ fn effects(
             ..
         } => {
             if *offen || *idxen {
-                regs(addr, &mut r)?;
+                regs(addr, &mut *r)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            regs(rsrc, &mut *r)?;
+            regs(soffset, &mut *r)?;
             if *lds {
                 r.push(Reg::S(M0));
             }
             if let Some(d) = data {
                 if name.contains("_load_") {
                     if !lds {
-                        regs(d, &mut w)?;
+                        regs(d, &mut *w)?;
                     }
                 } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
+                    regs(d, &mut *r)?;
                 } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
+                    regs(d, &mut *r)?;
                     if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                        regs(&atomic_result(d, name), &mut *w)?;
                     }
                 } else {
                     return Err(unsupported());
@@ -2525,17 +2573,17 @@ fn effects(
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
+                regs(a, &mut *r)?;
             }
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(data, &mut *r)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(data, &mut *r)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    regs(&atomic_result(data, name), &mut *w)?;
                 }
             } else {
-                regs(data, &mut w)?;
+                regs(data, &mut *w)?;
             }
         }
         Fields::Flat {
@@ -2546,28 +2594,29 @@ fn effects(
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
+                regs(o, &mut *r)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut *w)?;
             }
         }
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
-                regs(s, &mut r)?;
+                regs(s, &mut *r)?;
             }
         }
     }
     if vector {
         r.extend(mask(EXEC));
     }
-    let mut seen = Vec::with_capacity(r.len());
     r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
+        let i = index(*reg);
+        let (word, bit) = (i / 64, 1 << (i % 64));
+        let new = seen[word] & bit == 0;
+        seen[word] |= bit;
         new
     });
-    Ok(Some((r, w)))
+    Ok(true)
 }
 
 /// Scalar ALU opcodes that set SCC (carry, overflow, comparison, or "result
