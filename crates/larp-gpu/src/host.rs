@@ -15509,6 +15509,24 @@ pub(crate) fn retire_presenter<T>(
     Some(())
 }
 
+/// A proxy whose creation failed after the SDK may have taken the window.
+/// No native chain is made while it is here; its teardown is retried at each
+/// present (and at exit), and the retained state is never dropped partially.
+static RETIRING_XEFG: Mutex<Option<crate::xefg::Presentation>> = Mutex::new(None);
+
+/// Retires a half-built proxy, if any. False while it still owns the window
+/// and its work, so no replacement swap chain may be made yet.
+fn retire_failed_xefg() -> bool {
+    let mut slot = RETIRING_XEFG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(presenter) = slot.as_mut() else {
+        return true;
+    };
+    if presenter.shutdown(|| ()).is_some() {
+        *slot = None;
+    }
+    slot.is_none()
+}
+
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
 /// time and its share of counters, some of which the lines below take
 /// every second (`Second`) or every five (`Lines`, diagnostics builds).
@@ -18119,6 +18137,13 @@ impl Host {
     /// initialization queue, release the proxy, destroy both contexts.
     /// A retirement that still owns work is left to the process's exit.
     pub(crate) fn shutdown_xefg(&self) {
+        // A proxy kept after a failed setup is torn down first; a failure here
+        // leaves it to process exit, never to a partial drop.
+        if !retire_failed_xefg() {
+            tracing::warn!(
+                "XeSS frame generation: a failed proxy was not retired at exit; the OS reclaims it"
+            );
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.as_ref().is_none_or(|p| p.xefg.is_none()) {
             return;
@@ -18467,6 +18492,11 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // A failed XeSS setup may still own this window; present nothing until
+        // its proxy is torn down rather than make a second chain over it.
+        if !retire_failed_xefg() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -18547,23 +18577,40 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             let requested_xefg = crate::dlssfg::xefg_requested();
+            let mut retiring = None;
             let xefg = if requested_xefg {
                 // The active adapter only: the SDK's own creation decides the
                 // rest. Wine/Proton is a supported target, so no host gate.
-                let supported = self.is_amd() || self.is_discrete_nvidia();
-                crate::xefg::Presentation::create(
+                let eligible = self.is_amd() || self.is_discrete_nvidia();
+                match crate::xefg::Presentation::create(
                     &factory,
                     &self.device,
                     &self.queues[crate::queues::GRAPHICS],
                     hwnd,
                     &desc,
-                    supported,
-                )
+                    eligible,
+                ) {
+                    Ok(made) => Some(made),
+                    Err(crate::xefg::CreateFailure::Unavailable(reason)) => {
+                        tracing::warn!(%reason, "swap chain: XeSS Frame Generation unavailable; presenting natively");
+                        None
+                    }
+                    Err(crate::xefg::CreateFailure::Retiring(presenter, reason)) => {
+                        tracing::warn!(%reason, "swap chain: XeSS Frame Generation may still own the window; no replacement until its proxy is torn down");
+                        retiring = Some(presenter);
+                        None
+                    }
+                }
             } else {
                 None
             };
             let (swap_chain, xefg) = if let Some((chain, presenter)) = xefg {
-                (chain, Some(presenter))
+                (Some(chain), Some(presenter))
+            } else if let Some(presenter) = retiring {
+                // A half-built proxy may own the window: keep it for the retry
+                // rather than make a second chain over it.
+                *RETIRING_XEFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(presenter);
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
             } else {
                 // With Streamline's frame generation: through its factory proxy
                 // and on its queue proxy, so the swap chain is its proxy.
@@ -18586,8 +18633,9 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?,
                 };
-                (swap_chain, None)
+                (Some(swap_chain), None)
             };
+            let Some(swap_chain) = swap_chain else { unreachable!() };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

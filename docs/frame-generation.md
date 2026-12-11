@@ -114,7 +114,7 @@ The pinned files are, from the official zip:
 | `libxell.dll` | `415368` | `d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7` |
 | `libxess_fg.dll` | `22957432` | `ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27` |
 
-The SDK zip itself is SHA-256 `88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990`. The first run of a future hardening pass will check these exact bytes before loading either module; until then treat any other file as unsupported.
+The SDK zip itself is SHA-256 `88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990`. larp checks both files' exact size and SHA-256 before either module is loaded, holds both open until both have loaded, and loads `libxell.dll` first. A missing, truncated or modified file, or a copy of either DLL that something else already loaded into the process, makes XeSS unavailable for that run: larp presents natively, says why, and never substitutes another generator. Restart after correcting the files.
 
 ### In the game
 
@@ -128,5 +128,6 @@ The SDK zip itself is SHA-256 `88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8e
 - **Upscaler inputs are required.** Depth, motion vectors, camera jitter and frame constants come from the selected upscaler's dispatch. The title's menu and loading screens present the rendered frame only; generation recovers once a game frame supplies valid inputs.
 - **External frame-generation tools conflict.** A detected external injector (including an installed but inactive OptiScaler, and MFG Unlocker) prevents the proxy from being created: remove or disable it and restart. larp does not unload or reconfigure third-party code, and does not combine two presentation owners.
 - **HUD-less colour is optional.** larp tags the frame before the title's interface when a size/format-matched capture is available; otherwise it interpolates the composited frame with automatic UI composition.
+- **Supported outputs:** SDR `R8G8B8A8_UNORM`/`B8G8R8A8_UNORM` and HDR10 `R10G10B10A2_UNORM` (with the existing PQ colour space) start the proxy. FP16/scRGB or another output format presents natively with a stated reason.
 - **2x cap.** The target matrix gets one generated frame per title frame. `5x`/`6x` requests run at 2x and say so.
 - **Returning to the previous generator:** select **DLSS**/**FSR**/etc. (or unset `LARP_FRAME_GENERATOR`) and restart. Frame generation is off by default and the automatic DLSS → FSR choice is unchanged.

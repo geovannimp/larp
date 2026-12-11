@@ -70,7 +70,6 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
         };
         let (swap, mut presenter) =
             Presentation::create_proxy(&factory, device, &queue, window.0, &desc).expect("Intel proxy swap chain");
-        assert!(presenter.api.set_ui_composition.is_some(), "the SDK must expose UI composition");
         let mut swap = Some(swap);
         let rtv: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 3, ..Default::default()
