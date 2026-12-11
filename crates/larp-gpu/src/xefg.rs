@@ -7,9 +7,9 @@
 //! changed. A process selects it with `LARP_FRAME_GENERATOR=xefg` or `6`;
 //! 5 stays reserved for ANR (#3384).
 //!
-//! W1 keeps the Pinned runtime loading name-based and the inputs
-//! best-effort. Exact-bytes verification, input ordering and the XeLL
-//! timing token are added by the follow-up package.
+//! The runtime module checks both pinned files before either is loaded, so a
+//! modified, truncated or preloaded Intel DLL never initializes the SDK.
+//! Input ordering and the XeLL timing token are the follow-up package's.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
@@ -22,14 +22,16 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE, ID3D12CommandQueue, ID3D12Device,
     ID3D12Fence, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R10G10B10A2_UNORM,
+};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
 };
 
 use windows::core::{GUID, Interface};
 
-const FG_DLL: &str = "libxess_fg.dll";
-const XELL_DLL: &str = "libxell.dll";
 const SUCCESS: i32 = 0;
 
 // xefg_swapchain.h / xefg_swapchain_d3d12.h (XeSS SDK 3.0.2), xell.h.
@@ -43,6 +45,7 @@ const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_AUTO: u32 = 0;
 const UI_MODE_NONE: u32 = 1;
 
+mod runtime;
 #[cfg(test)]
 mod hud_probe;
 const LOG_WARNING: u32 = 2;
@@ -110,17 +113,9 @@ const _: () = assert!(size_of::<FrameConstants>() == 152);
 type Handle = *mut c_void;
 type LogFn = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
 
-struct Module(usize);
-impl Drop for Module {
-    fn drop(&mut self) {
-        // SAFETY: this owns one LoadLibraryExW reference.
-        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
-    }
-}
-
 struct Api {
-    _fg_module: Module,
-    _xell_module: Module,
+    _fg_module: runtime::Module,
+    _xell_module: runtime::Module,
     create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     set_logging: unsafe extern "C" fn(Handle, u32, LogFn, *mut c_void) -> i32,
     set_latency: unsafe extern "C" fn(Handle, Handle) -> i32,
@@ -135,13 +130,17 @@ struct Api {
     ) -> i32,
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
-    set_ui_composition: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
+    set_ui_composition: unsafe extern "C" fn(Handle, u32) -> i32,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
     destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    /// Required (the SDK must have it): the frame timeline's sleep step,
+    /// used by the XeLL token pipeline.
+    #[allow(dead_code)]
+    xell_sleep: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
     xell_destroy: unsafe extern "C" fn(Handle) -> i32,
@@ -175,41 +174,14 @@ fn failure_reason() -> String {
         .unwrap_or_else(|| "the Intel XeSS runtime could not be initialized".to_owned())
 }
 
-/// Loads Intel's frame generation and latency reduction from the launcher directory.
+/// Finds the exports of the verified pair under `dir`.
 #[allow(clippy::missing_transmute_annotations)]
 fn load(dir: &Path) -> Result<Api, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LoadLibraryExW,
-    };
-    let open = |name: &str| -> Result<_, String> {
-        let path = std::path::absolute(dir.join(name)).map_err(|e| e.to_string())?;
-        if !path.is_file() {
-            return Err(format!("no {name} in {}", dir.display()));
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: a NUL-terminated path; its own folder and System32 only.
-        let module = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if module.is_null() {
-            return Err(format!(
-                "{name} did not load ({})",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(Module(module as usize))
-    };
-    let xell = open(XELL_DLL)?;
-    let fg = open(FG_DLL)?;
-    let find = |module: &Module, name: &CStr| {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let (xell, fg) = runtime::load_pair(dir, runtime::load_module)?;
+    let find = |module: &runtime::Module, name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
-        unsafe { GetProcAddress(module.0 as _, name.as_ptr().cast()) }
+        unsafe { GetProcAddress(module.handle(), name.as_ptr().cast()) }
             .map(|f| f as *const c_void)
             .ok_or_else(|| format!("no {} export", name.to_string_lossy()))
     };
@@ -223,15 +195,14 @@ fn load(dir: &Path) -> Result<Api, String> {
             init_from_desc: t(find(&fg, c"xefgSwapChainD3D12InitFromSwapChainDesc")?),
             swap_chain_ptr: t(find(&fg, c"xefgSwapChainD3D12GetSwapChainPtr")?),
             set_enabled: t(find(&fg, c"xefgSwapChainSetEnabled")?),
-            set_ui_composition: find(&fg, c"xefgSwapChainSetUiCompositionState")
-                .ok()
-                .map(|f| t(f)),
+            set_ui_composition: t(find(&fg, c"xefgSwapChainSetUiCompositionState")?),
             tag_resource: t(find(&fg, c"xefgSwapChainD3D12TagFrameResource")?),
             tag_constants: t(find(&fg, c"xefgSwapChainTagFrameConstants")?),
             set_present_id: t(find(&fg, c"xefgSwapChainSetPresentId")?),
             last_status: t(find(&fg, c"xefgSwapChainGetLastPresentStatus")?),
             destroy: t(find(&fg, c"xefgSwapChainDestroy")?),
             xell_create: t(find(&xell, c"xellD3D12CreateContext")?),
+            xell_sleep: t(find(&xell, c"xellSleep")?),
             xell_sleep_mode: t(find(&xell, c"xellSetSleepMode")?),
             xell_marker: t(find(&xell, c"xellAddMarkerData")?),
             xell_destroy: t(find(&xell, c"xellDestroyContext")?),
@@ -270,10 +241,7 @@ pub(crate) fn ready() -> bool {
 }
 
 pub(crate) fn hudless_wanted() -> bool {
-    ready()
-        && crate::dlssfg::xefg_requested()
-        && crate::dlssfg::asked_count() != 0
-        && matches!(API.as_ref(), Ok(api) if api.set_ui_composition.is_some())
+    ready() && crate::dlssfg::xefg_requested() && crate::dlssfg::asked_count() != 0
 }
 
 pub(crate) fn generated_each() -> u32 {
@@ -578,6 +546,54 @@ mod completion_tests {
     }
 }
 
+/// The generated frames the SDK reports for the Present that just returned:
+/// only an accepted present with frame generation on and a successful
+/// interpolation adds one. The base meter counts the title's frames itself.
+fn generated_frames(presented: bool, status_code: i32, status: &PresentStatus) -> u32 {
+    if presented
+        && status_code == SUCCESS
+        && status.frame_gen_result == SUCCESS
+        && status.is_frame_gen_enabled != 0
+    {
+        status.frames_presented.saturating_sub(1).min(INTERPOLATED_FRAMES)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn present_status_counts_generated_frames_only_when_the_sdk_reports_them() {
+    let two = PresentStatus {
+        frames_presented: 2,
+        frame_gen_result: SUCCESS,
+        is_frame_gen_enabled: 1,
+    };
+    // S_OK and two presented frames: one of them was generated.
+    assert_eq!(generated_frames(true, SUCCESS, &two), 1);
+    // A warmup present, an occluded or failed interpolation, frame
+    // generation off, a refused Present, and a failed status call add none.
+    assert_eq!(
+        generated_frames(true, SUCCESS, &PresentStatus { frames_presented: 1, ..two }),
+        0
+    );
+    assert_eq!(
+        generated_frames(true, SUCCESS, &PresentStatus { frame_gen_result: -1, ..two }),
+        0
+    );
+    assert_eq!(
+        generated_frames(true, SUCCESS, &PresentStatus { is_frame_gen_enabled: 0, ..two }),
+        0
+    );
+    assert_eq!(generated_frames(false, SUCCESS, &two), 0);
+    assert_eq!(generated_frames(true, -2005270527, &two), 0);
+    // One generated frame to each is the cap, however many are reported.
+    assert_eq!(
+        generated_frames(true, SUCCESS, &PresentStatus { frames_presented: 3, ..two }),
+        1
+    );
+}
+
 pub(crate) struct Presentation {
     api: &'static Api,
     fg: Handle,
@@ -598,6 +614,51 @@ pub(crate) struct Presentation {
 // SAFETY: the host presenter mutex owns and serializes the SDK handles.
 unsafe impl Send for Presentation {}
 
+/// Why the proxy is not presenting, and whether it may still own the window.
+pub(crate) enum CreateFailure {
+    /// Nothing of the proxy owns the window: present natively.
+    Unavailable(String),
+    /// Setup failed after the SDK may have taken the window. Its state must
+    /// be retired (and its teardown retried) before a native chain replaces it.
+    Retiring(Presentation, String),
+}
+
+impl std::fmt::Debug for CreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(reason) => f.debug_tuple("Unavailable").field(reason).finish(),
+            Self::Retiring(_, reason) => f.debug_tuple("Retiring").field(reason).finish(),
+        }
+    }
+}
+
+/// The swap-chain formats whose colour the proxy presents: SDR 8-bit and
+/// HDR10's 10-bit (whose PQ colour space the host sets on the proxy too).
+/// FP16/scRGB and other outputs present natively.
+pub(crate) fn supported_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_starts_only_on_sdr_8bit_or_hdr10_swap_chains() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    assert!(supported_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert!(supported_format(DXGI_FORMAT_B8G8R8A8_UNORM));
+    assert!(supported_format(DXGI_FORMAT_R10G10B10A2_UNORM));
+    for unsupported in [
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM,
+    ] {
+        assert!(!supported_format(unsupported), "{unsupported:?}");
+    }
+}
+
 impl Drop for Presentation {
     fn drop(&mut self) {
         // The host retires a live presenter explicitly. This also covers a context
@@ -610,24 +671,45 @@ impl Drop for Presentation {
 }
 
 impl Presentation {
+    /// Binds the SDK's proxy to `hwnd`, after the adapter, external-tool and
+    /// format checks that must fall back to native presentation.
     pub(crate) fn create(
         factory: &IDXGIFactory2,
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
-        supported: bool,
-    ) -> Option<(IDXGISwapChain3, Self)> {
-        if !supported {
-            note_failure("this adapter is not one XeSS Frame Generation supports");
+        eligible: bool,
+    ) -> Result<(IDXGISwapChain3, Self), CreateFailure> {
+        let unavailable = |reason: String| {
+            note_failure(reason.clone());
             INITIALIZATION_FAILED.store(true, Ordering::Release);
-            return None;
+            tracing::warn!(reason, "XeSS frame generation: not presenting through its proxy");
+            CreateFailure::Unavailable(reason)
+        };
+        if !eligible {
+            return Err(unavailable(
+                "this adapter is not one XeSS Frame Generation supports".to_owned(),
+            ));
         }
-        let proxy = Self::create_proxy(factory, device, queue, hwnd, desc);
-        if proxy.is_none() {
+        // A tool that already owns frame generation is never combined with
+        // this one, and is never unloaded or changed here.
+        if crate::mfg::external_loaded() || crate::mfg::optiscaler().is_some() {
+            return Err(unavailable(
+                "remove or disable the external frame-generation tool and restart".to_owned(),
+            ));
+        }
+        if !supported_format(desc.Format) {
+            return Err(unavailable(format!(
+                "a swap chain of format {} is not one XeSS Frame Generation presents",
+                desc.Format.0
+            )));
+        }
+        let made = Self::create_proxy(factory, device, queue, hwnd, desc);
+        if made.is_err() {
             INITIALIZATION_FAILED.store(true, Ordering::Release);
         }
-        proxy
+        made
     }
 
     fn create_proxy(
@@ -636,30 +718,29 @@ impl Presentation {
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
-    ) -> Option<(IDXGISwapChain3, Self)> {
-        let api = sdk()
-            .map_err(|error| {
-                note_failure(error);
-                tracing::warn!(%error, "XeSS frame generation: runtime unavailable; using native presentation");
-            })
-            .ok()?;
+    ) -> Result<(IDXGISwapChain3, Self), CreateFailure> {
+        let api = sdk().map_err(|error| {
+            note_failure(error);
+            tracing::warn!(%error, "XeSS frame generation: runtime unavailable; using native presentation");
+            CreateFailure::Unavailable(error.to_owned())
+        })?;
         // SAFETY: this fence is initialized on the same device as the XeSS queue.
-        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|error| {
-                note_failure(error.to_string());
-                tracing::warn!(%error, "XeSS frame generation: could not create a completion fence");
-            })
-            .ok()?;
+        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| {
+            note_failure(error.to_string());
+            tracing::warn!(%error, "XeSS frame generation: could not create a completion fence");
+            CreateFailure::Unavailable(error.to_string())
+        })?;
         let mut xell = null_mut();
         // SAFETY: live device; the SDK returns an owned XeLL context.
         let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
         if code < SUCCESS || xell.is_null() {
-            note_failure(format!("XeLL context creation failed ({code})"));
+            let reason = format!("XeLL context creation failed ({code})");
+            note_failure(reason.clone());
             tracing::warn!(
                 code,
                 "XeSS frame generation: XeLL context could not be created; using native presentation"
             );
-            return None;
+            return Err(CreateFailure::Unavailable(reason));
         }
         let sleep = SleepParams {
             minimum_interval_us: 0,
@@ -676,14 +757,15 @@ impl Presentation {
             }
         };
         if code < SUCCESS || fg.is_null() {
-            note_failure(format!("device or low latency initialization failed ({code})"));
+            let reason = format!("device or low latency initialization failed ({code})");
+            note_failure(reason.clone());
             tracing::warn!(
                 code,
                 "XeSS frame generation: device or low latency initialization failed; using native presentation"
             );
             // SAFETY: owned by this function until transferred to Presentation.
             unsafe { (api.xell_destroy)(xell) };
-            return None;
+            return Err(CreateFailure::Unavailable(reason));
         }
         let mut made = Self {
             api,
@@ -712,7 +794,7 @@ impl Presentation {
             temp_texture_heap: null_mut(),
             texture_heap_offset: 0,
             pipeline_library: null_mut(),
-            ui_mode: ui_mode(api.set_ui_composition.is_some()),
+            ui_mode: ui_mode(true),
         };
         let mut chain = null_mut();
         // SAFETY: the API is loaded and owns its proxy; inputs are live native objects.
@@ -744,21 +826,27 @@ impl Presentation {
                 // SAFETY: a non-null interface returned by the SDK is ours to release.
                 drop(unsafe { IDXGISwapChain4::from_raw(chain) });
             }
-            note_failure(format!("proxy swap chain initialization failed ({code})"));
+            let reason = format!("proxy swap chain initialization failed ({code})");
+            note_failure(reason.clone());
             tracing::warn!(
                 code,
-                "XeSS frame generation: proxy swap chain initialization failed; using native presentation"
+                "XeSS frame generation: proxy swap chain initialization failed; its state is kept until teardown"
             );
-            return None;
+            // The SDK may already own the window: keep this context so the
+            // host retires it before any native swap chain replaces it.
+            return Err(CreateFailure::Retiring(made, reason));
         }
         // SAFETY: SDK returned an owned COM reference.
-        let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
+        let proxy = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
+            Ok(proxy) => proxy,
+            Err(error) => return Err(CreateFailure::Retiring(made, error.to_string())),
+        };
         READY.store(true, Ordering::Release);
         tracing::info!(
             max_multiplier = INTERPOLATED_FRAMES + 1,
             "XeSS frame generation: proxy swap chain initialized"
         );
-        Some((proxy, made))
+        Ok((proxy, made))
     }
 
     fn enable(&mut self, on: bool) -> bool {
@@ -891,9 +979,7 @@ impl Presentation {
             });
             let ui_changed = update_ui_composition(&mut self.ui_composition, has_hudless, |on| {
                 // SAFETY: the initialized SDK context is exclusively owned here.
-                self.api
-                    .set_ui_composition
-                    .is_some_and(|set| unsafe { set(self.fg, u32::from(on)) == SUCCESS })
+                unsafe { (self.api.set_ui_composition)(self.fg, u32::from(on)) == SUCCESS }
             });
             let constants = FrameConstants {
                 view: input.view,
@@ -987,18 +1073,7 @@ impl Presentation {
             (self.api.last_status)(self.fg, &mut status)
         };
         self.id = self.id.wrapping_add(1).max(1);
-        let generated = if success
-            && code == SUCCESS
-            && status.frame_gen_result == SUCCESS
-            && status.is_frame_gen_enabled != 0
-        {
-            status
-                .frames_presented
-                .saturating_sub(1)
-                .min(INTERPOLATED_FRAMES)
-        } else {
-            0
-        };
+        let generated = generated_frames(success, code, &status);
         GENERATED.store(generated, Ordering::Relaxed);
         if self.enabled && code == SUCCESS && status.frame_gen_result < SUCCESS {
             self.diagnostic("interpolation", status.frame_gen_result);
