@@ -335,7 +335,7 @@
         "setting.fov_third_vehicle.label": "FOV: üçüncü şahıs, araç",
         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: her kare için 1 ila 5 (2x–6x; FSR ve DittoSR 1 kare üretir). DLSS, FSR veya DittoSR ölçekleme gerekir.",
         "setting.frame_generation.label": "Kare üretimi",
-        "setting.frame_generator.about": "Oyun kareleri arasına ara kare üreten yöntem: NVIDIA DLSS kare üretimi, AMD FSR, katmanın kendi üreteci MVFG (her kartta 6x'e kadar), DittoSR (kendi ini dosyasındaki frame_gen=1) veya ANR (ayrı kurulum, katmanın kendi temposuyla). Hepsi her ölçekleyiciyle çalışır.",
+        "setting.frame_generator.about": "Oyun kareleri arasına ara kare üreten yöntem: NVIDIA DLSS kare üretimi, AMD FSR, katmanın kendi üreteci MVFG (her kartta 6x'e kadar), DittoSR (kendi ini dosyasındaki frame_gen=1) veya ANR (ayrı kurulum, katmanın kendi temposuyla). Hepsi her ölçekleyiciyle çalışır. XeSS Frame Generation XeLL ile 2x üretir; ona geçiş veya ondan çıkış yeniden başlatma gerektirir.",
         "setting.frame_generator.label": "Kare üreteci",
         "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler.",
         "setting.frame_rate.label": "FPS sınırı",
@@ -440,6 +440,7 @@
         "setting.start_reason.rt_local_shadows": "oyun değeri çalışırken alır, ancak çizimi yalnızca oluşturucu kaynakları yeniden oluşturulduğunda yapar",
         "setting.start_reason.upload_buffers": "ana bilgisayar GPU yükleme tamponları aygıt başlatılışında bir kez seçilir",
         "setting.start_reason.weather_fix": "kanca başlık başlamadan önce bir kez yerleştirilir",
+        "setting.start_reason.xefg": "XeSS Frame Generation'a geçiş veya ondan çıkış takas zincirini değiştirir",
         "setting.subsurface_scatter_quality.about": "Yüzey altı saçılım kalitesi (cilt vb.).",
         "setting.subsurface_scatter_quality.label": "Yüzey altı saçılım",
         "setting.sync_interval.about": "Kare başına ekran yenileme sayısı; yalnızca FPS sınırı 0 iken çalışır.",
@@ -573,6 +574,10 @@
         "status.taken_next_start": "Sonraki başlatmada uygulanır.",
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
-        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor."
+        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+        "status.xefg_active": "XeSS Frame Generation etkin ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation kullanılamıyor: {0}. Kareler üretim olmadan sunuluyor.",
+        "status.xefg_starting": "XeSS Frame Generation takas zinciri henüz başlatılmadı.",
+        "status.xefg_waiting": "XeSS Frame Generation uyumlu ölçekleyici verilerini bekliyor."
     }
 }

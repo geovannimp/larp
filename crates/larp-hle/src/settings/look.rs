@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 

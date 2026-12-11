@@ -336,7 +336,7 @@
         "setting.fov_third_vehicle.label": "FOV: tercera persona, vehículo",
         "setting.frame_generation.about": "Genera de uno a cinco fotogramas adicionales por cada fotograma del juego (de 2× a 6×). FSR y DittoSR solo generan uno (2×). Requiere DLSS, FSR o DittoSR como escalador.",
         "setting.frame_generation.label": "Generación de fotogramas",
-        "setting.frame_generator.about": "Qué genera las imágenes entre fotogramas: la generación de NVIDIA DLSS, la de AMD FSR, MVFG, la propia de la capa (cualquier tarjeta, hasta 6x), la de DittoSR (frame_gen=1 en su ini) o la de ANR (instalación aparte, con el ritmo de la propia capa). Cualquiera funciona con cualquier escalador.",
+        "setting.frame_generator.about": "Qué genera las imágenes entre fotogramas: la generación de NVIDIA DLSS, la de AMD FSR, MVFG, la propia de la capa (cualquier tarjeta, hasta 6x), la de DittoSR (frame_gen=1 en su ini) o la de ANR (instalación aparte, con el ritmo de la propia capa). Cualquiera funciona con cualquier escalador. XeSS Frame Generation genera 2× con XeLL y requiere reiniciar al activarlo o desactivarlo.",
         "setting.frame_generator.label": "Generador de fotogramas",
         "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
         "setting.frame_rate.label": "Límite de fotogramas",
@@ -441,6 +441,7 @@
         "setting.start_reason.rt_local_shadows": "el juego toma el valor mientras se ejecuta, pero solo dibuja con él cuando sus recursos de renderizado se crean de nuevo",
         "setting.start_reason.upload_buffers": "los búferes de subida de la GPU del anfitrión se eligen una vez al iniciar el dispositivo",
         "setting.start_reason.weather_fix": "el hook se instala una vez antes de iniciar el título",
+        "setting.start_reason.xefg": "cambiar a o desde XeSS Frame Generation cambia la cadena de presentación",
         "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",
         "setting.subsurface_scatter_quality.label": "Dispersión subsuperficial",
         "setting.sync_interval.about": "Refrescos de pantalla por fotograma; fija la tasa solo con el límite de fotogramas en 0.",
@@ -574,6 +575,10 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "status.xefg_active": "XeSS Frame Generation está activo ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation no está disponible: {0}. Se muestran los fotogramas sin generación.",
+        "status.xefg_starting": "La cadena de presentación de XeSS Frame Generation aún no se ha inicializado.",
+        "status.xefg_waiting": "XeSS Frame Generation espera datos de escalador compatibles."
     }
 }
