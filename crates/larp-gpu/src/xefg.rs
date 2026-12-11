@@ -1243,22 +1243,27 @@ impl Presentation {
     }
 
     /// Brackets the actual proxy Present (`id`: this frame's XeLL id) and
-    /// names it to `xefgSwapChainSetPresentId`. A frame with no XeLL token
-    /// presents through without an id or markers.
-    pub(crate) fn present_starting(&mut self, id: Option<u32>) {
-        let Some(id) = id else { return };
+    /// names it to `xefgSwapChainSetPresentId`. Returns whether the proxy
+    /// Present may be made now: a frame with no XeLL token presents through
+    /// without an id or markers; a marker or present-id failure skips this
+    /// Present and invalidates history (retiring the proxy if the disable is
+    /// refused), so the host never presents an unnamed frame.
+    pub(crate) fn present_starting(&mut self, id: Option<u32>) -> bool {
+        let Some(id) = id else { return true };
         if self.retirement.retiring() {
-            return;
+            return false;
         }
         // SAFETY: this context and the frame's id; the next call is Present.
-        let ok = unsafe {
+        let named = unsafe {
             self.xell.marker(id, XELL_PRESENT_START)
                 && (self.api.set_present_id)(self.fg, id) == SUCCESS
         };
-        if !ok {
+        if !named {
             self.diagnostic("present id", -1);
+            GENERATED.store(0, Ordering::Relaxed);
             let _ = self.stop_generating();
         }
+        named
     }
 
     pub(crate) fn presented(&mut self, success: bool, id: Option<u32>) -> u32 {
