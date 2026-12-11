@@ -911,6 +911,12 @@ struct Inputs {
     copies: Arc<InputCopies>,
     /// The exact host-list recording that produced ANR's copies.
     anr_recording: Option<u64>,
+    /// The `HostList::id()` that recorded this frame's copies: the XeSS
+    /// present copy list is ordered behind its submission.
+    producer: u64,
+    /// The XeLL token of the frame the inputs were published for; the proxy
+    /// only tags a present that carries exactly this token.
+    xell: Option<crate::reflex::XellFrame>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -1100,9 +1106,18 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    // The list that recorded the copies is this frame's producer: XeSS's
+    // present list is ordered behind its submission and never reads copies
+    // a later dispatch overwrote.
+    let producer = list.id();
+    if xefg_requested() {
+        crate::host::mark_xefg_producer(list);
+    }
     let inputs = Inputs {
         copies,
         anr_recording: anr.then(|| list.mark_anr_inputs()),
+        producer,
+        xell: None,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1156,6 +1171,10 @@ pub(crate) fn submitted(lists: &[This]) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            // The token is the submit thread's current frame, never one
+            // recorded with the commands: a loading frame or a failed XeLL
+            // sleep gives none, and the proxy presents through.
+            inputs.xell = crate::reflex::xefg_submitting();
             *submitted = Some(inputs);
         }
     }
@@ -1287,9 +1306,77 @@ pub(crate) enum XefgHudless<'a> {
     BeforeSeparatePlanes(&'a ID3D12Resource),
 }
 
+/// Whether a XeSS input is usable: every matrix, jitter and scale value is
+/// finite, so a broken camera or dispatch cannot tag a frame.
+fn xefg_inputs_finite(
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    jitter: &[f32; 2],
+    motion_scale: &[f32; 2],
+) -> bool {
+    view.iter()
+        .chain(projection)
+        .chain(jitter)
+        .chain(motion_scale)
+        .all(|value| value.is_finite())
+}
+
+/// Whether a present may tag its inputs: the present's XeLL token must be
+/// the one published with the inputs, and the inputs must be usable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InputVerdict {
+    Tag,
+    NoToken,
+    TokenMismatch,
+    Incompatible,
+}
+
+fn xefg_input_verdict(
+    present: Option<crate::reflex::XellFrame>,
+    published: Option<crate::reflex::XellFrame>,
+    usable: bool,
+) -> InputVerdict {
+    match (present, published) {
+        (None, _) => InputVerdict::NoToken,
+        (Some(_), None) => InputVerdict::TokenMismatch,
+        (Some(present), Some(published)) if present != published => InputVerdict::TokenMismatch,
+        (Some(_), Some(_)) if !usable => InputVerdict::Incompatible,
+        (Some(_), Some(_)) => InputVerdict::Tag,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_skips_stale_inputs_and_reseeds_after_a_gap() {
+    use crate::reflex::XellFrame;
+    use crate::xefg::resets_history;
+    use InputVerdict::{Incompatible, NoToken, Tag, TokenMismatch};
+    let frame = |epoch, id| Some(XellFrame::new(epoch, id));
+    // A loading/menu frame has no token, even with inputs published.
+    assert_eq!(xefg_input_verdict(None, frame(1, 9), true), NoToken);
+    // A different frame (its token was swallowed or is old) never tags.
+    assert_eq!(xefg_input_verdict(frame(1, 9), None, true), TokenMismatch);
+    assert_eq!(xefg_input_verdict(frame(1, 9), frame(1, 8), true), TokenMismatch);
+    assert_eq!(xefg_input_verdict(frame(2, 9), frame(1, 9), true), TokenMismatch);
+    // Broken dimensions or non-finite camera data never tag.
+    assert_eq!(xefg_input_verdict(frame(1, 9), frame(1, 9), false), Incompatible);
+    // The next eligible frame tags once, after a skipped frame it carries
+    // the reset (the last tagged frame was 8, this one is 10).
+    assert_eq!(xefg_input_verdict(frame(1, 10), frame(1, 10), true), Tag);
+    assert!(resets_history(false, Some(8), 10));
+    assert!(!resets_history(false, Some(9), 10));
+    // A NaN anywhere in the camera data makes the inputs unusable.
+    let view = [1.0; 16];
+    let mut projection = [0.0; 16];
+    projection[3] = f32::NAN;
+    assert!(!xefg_inputs_finite(&view, &projection, &[0.0; 2], &[1.0; 2]));
+    assert!(xefg_inputs_finite(&view, &projection.map(|v| if v.is_nan() { 0.0 } else { v }), &[0.0; 2], &[1.0; 2]));
+}
+
 /// Consume the inputs from the upscaler dispatch that was actually
 /// submitted and tag them for the XeSS proxy on `list`, the present's copy
-/// list. With no valid inputs the proxy presents the base frame.
+/// list. With no valid inputs — or a token that is not this present's — the
+/// proxy presents the base frame.
 pub(crate) fn tag_xefg(
     presenter: &mut crate::xefg::Presentation,
     list: &HostList,
@@ -1297,7 +1384,8 @@ pub(crate) fn tag_xefg(
     output: [u32; 2],
     plain: bool,
     hudless: Option<XefgHudless<'_>>,
-) {
+    token: Option<crate::reflex::XellFrame>,
+) -> crate::xefg::PresentGate {
     let inputs = held(&SUBMITTED).take();
     let view = inputs.as_ref().filter(|_| asked() > 0 && !plain).and_then(|input| {
         if !input.depth_inverted
@@ -1318,18 +1406,27 @@ pub(crate) fn tag_xefg(
         }
         let flatten = |matrix: M4| std::array::from_fn(|i| matrix[i / 4][i % 4] as f32);
         let view = input.camera.as_ref().and_then(|camera| View::of(camera, input));
-        if let Some(view) = view {
+        let matrices = if let Some(view) = view {
             Some((flatten(view.from_world), flatten(view.to_clip)))
         } else {
             // Full-screen motion vectors already carry camera motion. Use the
             // dispatch's projection if a matching viewport pose isn't available.
             crate::xefg::dispatch_matrices(input.render, input.planes, input.fov)
-        }
+        }?;
+        let jitter = input.jitter.map(|v| v.clamp(-0.5, 0.5));
+        xefg_inputs_finite(&matrices.0, &matrices.1, &jitter, &input.vectors_scale)
+            .then_some((matrices, jitter))
     });
-    let Some((inputs, (view, projection))) = inputs.zip(view) else {
-        presenter.before_present(&list.list, frame, None);
-        return;
+    let verdict = xefg_input_verdict(
+        token,
+        inputs.as_ref().and_then(|input| input.xell),
+        view.is_some(),
+    );
+    let Some((inputs, ((view, projection), jitter))) = inputs.zip(view).filter(|_| verdict == InputVerdict::Tag)
+    else {
+        return presenter.before_present(&list.list, frame, token.map_or(0, |token| token.id()), None);
     };
+    let token = token.expect("a tagged present has its XeLL token");
 
     let textures = [&inputs.copies.depth, &inputs.copies.vectors];
     let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1353,9 +1450,10 @@ pub(crate) fn tag_xefg(
             list.list.ResourceBarrier(&[transition(texture, state, copy_source)]);
         }
     }
-    presenter.before_present(
+    let gate = presenter.before_present(
         &list.list,
         frame,
+        token.id(),
         Some(crate::xefg::Frame {
             depth: textures[0],
             motion: textures[1],
@@ -1363,11 +1461,16 @@ pub(crate) fn tag_xefg(
             render: inputs.render,
             view,
             projection,
-            jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
+            jitter,
             motion_scale: inputs.vectors_scale,
             reset: inputs.reset,
         }),
     );
+    if gate == crate::xefg::PresentGate::Presenting {
+        // The host orders this copy list behind the producer that recorded
+        // the inputs, and never reads copies a later dispatch overwrote.
+        crate::host::mark_xefg_consumer(list, inputs.producer);
+    }
     if let Some((texture, state, _)) = hudless_resource {
         // SAFETY: the SDK records its copy now and returns the resource to COPY_SOURCE.
         unsafe {
@@ -1381,6 +1484,7 @@ pub(crate) fn tag_xefg(
     // SAFETY: restore both textures for their next use by the upscaler.
     unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, copy_source, INPUT_REST))) };
     list.hold(Box::new(inputs.copies));
+    gate
 }
 
 /// A list of ours and its allocator, our fence's value behind its last

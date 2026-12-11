@@ -113,9 +113,16 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 if hudless {
                     list.ResourceBarrier(&[transition(&back, render, copy_source)]);
                 }
-                presenter.before_present(
+                let id = frame as u32;
+                // The frame clock's markers stand at the tick and the
+                // submit thread's boundaries outside the presenter.
+                presenter.xell.marker(id, 0);
+                presenter.xell.marker(id, 1);
+                presenter.xell.marker(id, 2);
+                let gate = presenter.before_present(
                     &list,
                     frame,
+                    id,
                     Some(Frame {
                         depth: &depth,
                         motion: &motion,
@@ -141,9 +148,11 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 ]);
                 list.Close()?;
                 queue.ExecuteCommandLists(&[Some(command.clone())]);
-                presenter.present_starting();
+                assert_eq!(gate, super::PresentGate::Presenting);
+                presenter.xell.marker(id, 3);
+                presenter.present_starting(Some(id));
                 let result = proxy.Present(0, DXGI_PRESENT(0));
-                generated += presenter.presented(result == S_OK);
+                generated += presenter.presented(result == S_OK, Some(id));
                 queue.Signal(&fence, frame)?;
                 assert!(
                     super::wait_for_fence(frame, began + Duration::from_secs(15), || fence.GetCompletedValue()),

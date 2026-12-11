@@ -9,7 +9,9 @@
 //!
 //! The runtime module checks both pinned files before either is loaded, so a
 //! modified, truncated or preloaded Intel DLL never initializes the SDK.
-//! Input ordering and the XeLL timing token are the follow-up package's.
+//! Frame inputs are ordered producer-then-consumer by the host, and the frame
+//! clock's XeLL session (`crate::reflex`) supplies the one sleep and the frame
+//! ids the markers and Present use.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
@@ -49,10 +51,6 @@ mod runtime;
 #[cfg(test)]
 mod hud_probe;
 const LOG_WARNING: u32 = 2;
-const XELL_SIMULATION_START: u32 = 0;
-const XELL_SIMULATION_END: u32 = 1;
-const XELL_RENDERSUBMIT_START: u32 = 2;
-const XELL_RENDERSUBMIT_END: u32 = 3;
 const XELL_PRESENT_START: u32 = 4;
 const XELL_PRESENT_END: u32 = 5;
 
@@ -137,10 +135,9 @@ struct Api {
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
     destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
-    /// Required (the SDK must have it): the frame timeline's sleep step,
-    /// used by the XeLL token pipeline.
-    #[allow(dead_code)]
-    xell_sleep: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
+    /// Required (the SDK must have it): `xellSleep(context, frameId)` sleeps
+    /// the tick before the simulation of the frame the markers name.
+    xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
     xell_destroy: unsafe extern "C" fn(Handle) -> i32,
@@ -172,6 +169,88 @@ fn failure_reason() -> String {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| "the Intel XeSS runtime could not be initialized".to_owned())
+}
+
+/// Whether this run may not try XeSS again: a failed runtime, a proxy that
+/// had to be retired, or an SDK refusal. Correcting it needs a restart.
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn refuse_for_run(reason: &str) {
+    note_failure(reason.to_owned());
+    INITIALIZATION_FAILED.store(true, Ordering::Release);
+    DISABLED.store(true, Ordering::Release);
+}
+
+/// Stops XeSS for this run from the host: the proxy's output is no longer
+/// one it presents or the SDK refused to stop. Needs a restart.
+pub(crate) fn refuse_run(reason: &str) {
+    refuse_for_run(reason);
+}
+
+/// The SDK's XeLL context, shared with the frame clock (`crate::reflex`) so
+/// the tick's sleep and the proxy's markers use one frame timeline. The
+/// presentation owns its `Arc`; the clock takes short-lived snapshots and
+/// never holds a lock across a call.
+pub(crate) struct XellSession {
+    api: &'static Api,
+    xell: Handle,
+    epoch: u64,
+}
+
+// SAFETY: the SDK's context calls are thread-safe; the presentation
+// serializes teardown after unpublishing and waiting for snapshots to drop.
+unsafe impl Send for XellSession {}
+unsafe impl Sync for XellSession {}
+
+impl XellSession {
+    /// The epoch a token carries: a replaced session's tokens never match.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// `xellSleep`: the tick's sleep before input and simulation.
+    pub(crate) fn sleep(&self, frame_id: u32) -> bool {
+        // SAFETY: this owned context and a header's `uint32_t` frame id.
+        unsafe { (self.api.xell_sleep)(self.xell, frame_id) >= SUCCESS }
+    }
+
+    /// `xellAddMarkerData`, one of the `XELL_*` markers.
+    pub(crate) fn marker(&self, frame_id: u32, marker: u32) -> bool {
+        // SAFETY: this owned context and one of the header's markers.
+        unsafe { (self.api.xell_marker)(self.xell, frame_id, marker) >= SUCCESS }
+    }
+}
+
+/// The proxy's terminal state: a refusal to disable means this Present is
+/// skipped and native presentation returns only after the proxy is retired.
+#[derive(Default)]
+struct Retirement {
+    terminal: bool,
+    completed: bool,
+}
+
+/// What this Present may do after the inputs were offered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PresentGate {
+    /// Present through the proxy as recorded.
+    Presenting,
+    /// The SDK refused to stop interpolating: skip this Present and retire
+    /// the proxy before anything presents natively.
+    Retire,
+}
+
+impl Retirement {
+    fn refuse(&mut self) {
+        self.terminal = true;
+    }
+
+    fn retiring(&self) -> bool {
+        self.terminal && !self.completed
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
 }
 
 /// Finds the exports of the verified pair under `dir`.
@@ -313,6 +392,23 @@ pub(crate) struct Frame<'a> {
     pub reset: bool,
 }
 
+/// The SDK's history must reset at a flagged discontinuity, at a UI
+/// composition change, or whenever this frame does not follow the last one
+/// it tagged (a skipped present, a loading frame, a gap).
+pub(crate) fn resets_history(explicit: bool, last: Option<u64>, frame: u64) -> bool {
+    explicit || last.and_then(|last| last.checked_add(1)) != Some(frame)
+}
+
+#[cfg(test)]
+#[test]
+fn a_gap_reseeds_history_and_the_next_valid_frame_carries_reset() {
+    assert!(resets_history(true, Some(4), 5));
+    assert!(!resets_history(false, Some(4), 5));
+    assert!(resets_history(false, Some(3), 5));
+    assert!(resets_history(false, None, 5));
+    assert!(resets_history(false, Some(u64::MAX), u64::MAX));
+}
+
 fn ui_mode(can_toggle_composition: bool) -> u32 {
     // AUTO lets the SDK choose the composition mode from the inputs actually
     // tagged this frame. BACKBUFFER_HUDLESS requires a tag even with UI composition off.
@@ -403,6 +499,21 @@ impl Completion {
             self.state = FenceState::Complete;
         }
         Some(action())
+    }
+}
+
+/// Waits until `session` has no snapshot left but the caller's own, so the
+/// context may be destroyed. False at the deadline.
+fn wait_exclusive(session: &std::sync::Arc<XellSession>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if std::sync::Arc::strong_count(session) <= 1 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -546,6 +657,25 @@ mod completion_tests {
     }
 }
 
+#[cfg(test)]
+mod retirement_tests {
+    use super::Retirement;
+
+    #[test]
+    fn xefg_disable_failure_defers_native_replacement() {
+        // A refused `SetEnabled(false)` marks the proxy for terminal
+        // retirement: no Present is made through it and no native chain
+        // replaces it...
+        let mut retirement = Retirement::default();
+        assert!(!retirement.retiring());
+        retirement.refuse();
+        assert!(retirement.retiring());
+        // ...until the fence, proxy release and SDK destroy have completed.
+        retirement.complete();
+        assert!(!retirement.retiring());
+    }
+}
+
 /// The generated frames the SDK reports for the Present that just returned:
 /// only an accepted present with frame generation on and a successful
 /// interpolation adds one. The base meter counts the title's frames itself.
@@ -597,13 +727,12 @@ fn present_status_counts_generated_frames_only_when_the_sdk_reports_them() {
 pub(crate) struct Presentation {
     api: &'static Api,
     fg: Handle,
-    xell: Handle,
-    queue: ID3D12CommandQueue,
+    xell: std::sync::Arc<XellSession>,
     fence: ID3D12Fence,
     completion: Completion,
+    retirement: Retirement,
     enabled: bool,
     ui_composition: bool,
-    id: u32,
     last_frame: Option<u64>,
     last_present: Option<Instant>,
     logged_presents: bool,
@@ -630,6 +759,23 @@ impl std::fmt::Debug for CreateFailure {
             Self::Retiring(_, reason) => f.debug_tuple("Retiring").field(reason).finish(),
         }
     }
+}
+
+/// Whether another frame-generation tool already owns presentation. XeSS
+/// never runs beside one, and never unloads or changes it.
+fn external_presenter(external: bool, optiscaler: bool) -> bool {
+    external || optiscaler
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_rejects_other_latency_and_present_owners() {
+    // An external injector or an installed OptiScaler (even with its own
+    // generation off) prevents proxy creation; with none, XeSS may start.
+    assert!(external_presenter(true, false));
+    assert!(external_presenter(false, true));
+    assert!(external_presenter(true, true));
+    assert!(!external_presenter(false, false));
 }
 
 /// The swap-chain formats whose colour the proxy presents: SDR 8-bit and
@@ -665,7 +811,7 @@ impl Drop for Presentation {
         // dropped during setup, before a proxy reference is handed to the host.
         if self.shutdown(|| ()).is_none() {
             tracing::warn!("XeSS frame generation: keeping the unretired context and its queue until process exit");
-            std::mem::forget((self.queue.clone(), self.fence.clone()));
+            std::mem::forget((self.fence.clone(), self.xell.clone()));
         }
     }
 }
@@ -687,6 +833,9 @@ impl Presentation {
             tracing::warn!(reason, "XeSS frame generation: not presenting through its proxy");
             CreateFailure::Unavailable(reason)
         };
+        if DISABLED.load(Ordering::Acquire) {
+            return Err(CreateFailure::Unavailable(failure_reason()));
+        }
         if !eligible {
             return Err(unavailable(
                 "this adapter is not one XeSS Frame Generation supports".to_owned(),
@@ -694,7 +843,7 @@ impl Presentation {
         }
         // A tool that already owns frame generation is never combined with
         // this one, and is never unloaded or changed here.
-        if crate::mfg::external_loaded() || crate::mfg::optiscaler().is_some() {
+        if external_presenter(crate::mfg::external_loaded(), crate::mfg::optiscaler().is_some()) {
             return Err(unavailable(
                 "remove or disable the external frame-generation tool and restart".to_owned(),
             ));
@@ -707,7 +856,10 @@ impl Presentation {
         }
         let made = Self::create_proxy(factory, device, queue, hwnd, desc);
         if made.is_err() {
+            // Never initialize a second time in this process: the runtime,
+            // its context or the window state needs a restart.
             INITIALIZATION_FAILED.store(true, Ordering::Release);
+            DISABLED.store(true, Ordering::Release);
         }
         made
     }
@@ -770,13 +922,16 @@ impl Presentation {
         let mut made = Self {
             api,
             fg,
-            xell,
-            queue: queue.clone(),
+            xell: std::sync::Arc::new(XellSession {
+                api,
+                xell,
+                epoch: crate::reflex::next_xell_epoch(),
+            }),
             fence,
             completion: Completion::default(),
+            retirement: Retirement::default(),
             enabled: false,
             ui_composition: false,
-            id: 1,
             last_frame: None,
             last_present: None,
             logged_presents: false,
@@ -841,6 +996,7 @@ impl Presentation {
             Ok(proxy) => proxy,
             Err(error) => return Err(CreateFailure::Retiring(made, error.to_string())),
         };
+        crate::reflex::publish_xell(made.xell.clone());
         READY.store(true, Ordering::Release);
         tracing::info!(
             max_multiplier = INTERPOLATED_FRAMES + 1,
@@ -867,8 +1023,11 @@ impl Presentation {
         code == SUCCESS
     }
 
-    fn after_queue_completion<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
-        if !self.enable(false) {
+    fn after_queue_completion<T>(&mut self, require_disable: bool, action: impl FnOnce() -> T) -> Option<T> {
+        // A resize needs the SDK to have stopped interpolating; a terminal
+        // retirement does not (teardown only needs no further enable/tag
+        // calls and the submitted work to have run).
+        if !self.enable(false) && require_disable {
             return None;
         }
         self.last_present = None;
@@ -880,16 +1039,17 @@ impl Presentation {
         // The SDK owns the internal queue's resize and destruction work, with no
         // application fence for that queue. Release the proxy before destroying XeFG.
         // https://github.com/intel/xess/blob/v3.0.2/samples/basic_sample_frame_generation/basic_sample.cpp#L1391
-        let queue = &self.queue;
         let fence = &self.fence;
         self.completion.after_wait(
             |value| {
-                // SAFETY: this is the initialization queue and its private fence.
-                unsafe { queue.Signal(fence, value) }
-                    .map_err(|error| {
-                        tracing::debug!(%error, "XeSS frame generation: could not signal the completion fence");
-                    })
-                    .is_ok()
+                // Under the host's graphics queue lock: no concurrent
+                // submission or Present races this signal.
+                let signalled = crate::host::host_if_initialized()
+                    .is_some_and(|host| host.signal_xefg_queue(fence, value));
+                if !signalled {
+                    tracing::debug!("XeSS frame generation: could not signal the completion fence");
+                }
+                signalled
             },
             |value| {
                 // SAFETY: the fence is live and owned by this presenter.
@@ -904,53 +1064,71 @@ impl Presentation {
     }
 
     pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
-        let result = self.after_queue_completion(resize_proxy)?;
+        let result = self.after_queue_completion(true, resize_proxy)?;
+        // Resizing the proxy tags new buffers from the next frame on.
         self.completion.work_added();
         Some(result)
+    }
+
+    /// Whether the proxy was refused a disable (or a format it cannot
+    /// present) and must be retired before a native chain replaces it.
+    pub(crate) fn retiring(&self) -> bool {
+        self.retirement.retiring()
     }
 
     pub(crate) fn shutdown(&mut self, release_proxy: impl FnOnce()) -> Option<()> {
         if self.fg.is_null() {
             return Some(());
         }
-        self.after_queue_completion(release_proxy)?;
+        // Stop every tag, marker and present id first: unpublishing makes
+        // the frame clock present through, and the queue wait below covers
+        // the tagging lists already sent.
+        crate::reflex::unpublish_xell();
+        self.after_queue_completion(false, release_proxy)?;
+        // A cross-thread `xellSleep` may still hold a snapshot. Never destroy
+        // the context under it: defer, keeping every owner alive.
+        if !wait_exclusive(&self.xell, Duration::from_millis(1000)) {
+            tracing::debug!("XeSS frame generation: a XeLL call is still outstanding; retirement deferred");
+            return None;
+        }
         // SAFETY: the queue wait is complete, the host has released its proxy, and
-        // XeLL stays alive through successful XeFG destruction.
+        // no XeLL call is outstanding; XeLL stays alive through successful XeFG destruction.
         let code = unsafe { (self.api.destroy)(self.fg) };
         if code != SUCCESS {
-            tracing::debug!(code, "XeSS frame generation: the SDK did not destroy the context");
+            tracing::debug!(code, "XeSS frame generation: the SDK did not destroy the context; its owners are kept");
             return None;
         }
         self.fg = null_mut();
+        self.retirement.complete();
         READY.store(false, Ordering::Release);
         GENERATED.store(0, Ordering::Relaxed);
-        // SAFETY: the XeFG context no longer uses this owned XeLL handle.
-        unsafe { (self.api.xell_destroy)(self.xell) };
+        // SAFETY: the XeFG context no longer uses this owned XeLL handle,
+        // and this is the only snapshot left.
+        unsafe { (self.api.xell_destroy)(self.xell.xell) };
         Some(())
     }
 
+    /// Tags `frame`'s inputs onto `list` for the proxy present with `id`,
+    /// the XeLL frame id the frame clock gave. Never fabricates simulation
+    /// or submit markers: those stand at the tick and the submit thread's
+    /// boundaries (`crate::reflex`); only the actual Present is bracketed
+    /// here (`present_starting`, `presented`).
     pub(crate) fn before_present(
         &mut self,
         list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
         frame: u64,
+        id: u32,
         input: Option<Frame<'_>>,
-    ) {
+    ) -> PresentGate {
         self.completion.work_added();
+        if self.retirement.retiring() {
+            return PresentGate::Retire;
+        }
         let now = Instant::now();
         let interval = self
             .last_present
             .replace(now)
             .map(|last| now.duration_since(last));
-        // SAFETY: marker IDs match the frame subsequently presented through this proxy.
-        unsafe {
-            for marker in [
-                XELL_SIMULATION_START,
-                XELL_SIMULATION_END,
-                XELL_RENDERSUBMIT_START,
-            ] {
-                (self.api.xell_marker)(self.xell, self.id, marker);
-            }
-        }
         if let Some(input) = input {
             let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
             let tag = |kind, resource: &ID3D12Resource, size| ResourceData {
@@ -968,7 +1146,7 @@ impl Presentation {
                     (self.api.tag_resource)(
                         self.fg,
                         list.as_raw(),
-                        self.id,
+                        id,
                         &tag(RES_HUDLESS_COLOR, resource, size),
                     )
                 };
@@ -986,11 +1164,11 @@ impl Presentation {
                 projection: input.projection,
                 jitter: input.jitter,
                 motion_scale: input.motion_scale,
-                reset_history: u32::from(
-                    input.reset
-                        || ui_changed == Some(true)
-                        || self.last_frame.and_then(|last| last.checked_add(1)) != Some(frame),
-                ),
+                reset_history: u32::from(resets_history(
+                    input.reset || ui_changed == Some(true),
+                    self.last_frame,
+                    frame,
+                )),
                 frame_render_time: frame_ms,
             };
             // SAFETY: both textures are in COPY_SOURCE state and the caller
@@ -999,19 +1177,19 @@ impl Presentation {
                 let mut code = (self.api.tag_resource)(
                     self.fg,
                     list.as_raw(),
-                    self.id,
+                    id,
                     &tag(RES_DEPTH, input.depth, input.render),
                 );
                 if code >= SUCCESS {
                     code = (self.api.tag_resource)(
                         self.fg,
                         list.as_raw(),
-                        self.id,
+                        id,
                         &tag(RES_MOTION_VECTOR, input.motion, input.render),
                     );
                 }
                 if code >= SUCCESS {
-                    code = (self.api.tag_constants)(self.fg, self.id, &constants);
+                    code = (self.api.tag_constants)(self.fg, id, &constants);
                 }
                 code
             };
@@ -1034,22 +1212,26 @@ impl Presentation {
                 }
                 if ui_changed.is_none() {
                     tracing::debug!(
-                        "XeSS frame generation: UI composition toggle failed; skipping interpolation for this frame"
+                        "XeSS frame generation: UI composition toggle failed; retrying on the next frame"
                     );
                 }
-                self.enable(false);
+                return self.stop_generating();
             }
+            PresentGate::Presenting
         } else {
-            self.enable(false);
+            self.stop_generating()
         }
-        // SAFETY: matching frame ID for the previously tagged resources.
-        let code = unsafe {
-            (self.api.xell_marker)(self.xell, self.id, XELL_RENDERSUBMIT_END);
-            (self.api.set_present_id)(self.fg, self.id)
-        };
-        if code != SUCCESS {
-            self.diagnostic("present ID", code);
-            self.enable(false);
+    }
+
+    /// Stops interpolating. A refused disable means the next Present must
+    /// not be made through the proxy: the proxy is retired first.
+    fn stop_generating(&mut self) -> PresentGate {
+        if self.enable(false) {
+            PresentGate::Presenting
+        } else {
+            self.retirement.refuse();
+            refuse_for_run("the XeSS runtime refused to disable frame generation");
+            PresentGate::Retire
         }
     }
 
@@ -1060,19 +1242,34 @@ impl Presentation {
         }
     }
 
-    pub(crate) fn present_starting(&mut self) {
-        // SAFETY: the next call is Present on this same swap chain.
-        unsafe { (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_START) };
+    /// Brackets the actual proxy Present (`id`: this frame's XeLL id) and
+    /// names it to `xefgSwapChainSetPresentId`. A frame with no XeLL token
+    /// presents through without an id or markers.
+    pub(crate) fn present_starting(&mut self, id: Option<u32>) {
+        let Some(id) = id else { return };
+        if self.retirement.retiring() {
+            return;
+        }
+        // SAFETY: this context and the frame's id; the next call is Present.
+        let ok = unsafe {
+            self.xell.marker(id, XELL_PRESENT_START)
+                && (self.api.set_present_id)(self.fg, id) == SUCCESS
+        };
+        if !ok {
+            self.diagnostic("present id", -1);
+            let _ = self.stop_generating();
+        }
     }
 
-    pub(crate) fn presented(&mut self, success: bool) -> u32 {
+    pub(crate) fn presented(&mut self, success: bool, id: Option<u32>) -> u32 {
         let mut status = PresentStatus::default();
         // SAFETY: the present attempt for this ID has returned.
         let code = unsafe {
-            (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_END);
+            if let Some(id) = id {
+                self.xell.marker(id, XELL_PRESENT_END);
+            }
             (self.api.last_status)(self.fg, &mut status)
         };
-        self.id = self.id.wrapping_add(1).max(1);
         let generated = generated_frames(success, code, &status);
         GENERATED.store(generated, Ordering::Relaxed);
         if self.enabled && code == SUCCESS && status.frame_gen_result < SUCCESS {
