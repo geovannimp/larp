@@ -2271,6 +2271,7 @@ impl Module {
         let mut read_raw: FxHashMap<(u32, V, V, V), (u8, u32)> = FxHashMap::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        let mut spare: Vec<u32> = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -2357,9 +2358,14 @@ impl Module {
                     }
                 }
             }
+            // Two buffers for the block bodies, reused across blocks and
+            // rounds: a fresh `Vec` per block was an allocation and a copy
+            // of every body twice a round (a guarded buffer access makes
+            // many blocks).
             let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut kept = std::mem::replace(&mut spare, Vec::new());
+            kept.clear();
+            for i in body.iter().copied() {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     if !has_bits {
@@ -2454,6 +2460,7 @@ impl Module {
                 kept.push(i);
             }
             self.blocks[b].body = kept;
+            spare = body;
             if let Some(Term::CondBr(c, mut t, mut f)) = self.blocks[b].term {
                 let mut c = resolve(&repl, c);
                 if has_bits {
