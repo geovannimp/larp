@@ -1519,8 +1519,8 @@ mod tests {
         assert_eq!(own_env(def, "xefg"), Some(("xefg".to_owned(), 6.0)));
         assert_eq!(own_env(def, "XEFG"), Some(("XEFG".to_owned(), 6.0)));
         assert_eq!(own_env(def, "6"), Some(("6".to_owned(), 6.0)));
-        // 5 is reserved for ANR: not XeSS, and not a generator alias.
-        assert_eq!(own_env(def, "5"), None);
+        // 5 is ANR, not XeSS; 6 is XeSS only on the generator target.
+        assert_eq!(own_env(def, "5"), Some(("5".to_owned(), 5.0)));
         // No other target reads 6 (or "xefg") as a generator.
         let upscaler = SETTINGS.iter().find(|s| s.target == Target::Upscaler).unwrap();
         assert_eq!(own_env(upscaler, "6"), None);

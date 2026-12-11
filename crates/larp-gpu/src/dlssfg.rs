@@ -3574,6 +3574,11 @@ pub(crate) fn streamline_requested_count() -> u32 {
     streamline_request().1
 }
 
+/// The raw count asked for, before ANR or another provider changes it.
+pub(crate) fn asked_count() -> u32 {
+    asked()
+}
+
 /// The ANR selection and DLSS-G count from the same generator snapshot.
 pub(crate) fn streamline_request() -> (bool, u32) {
     let generator = ASKED_GENERATOR.load(Relaxed);
