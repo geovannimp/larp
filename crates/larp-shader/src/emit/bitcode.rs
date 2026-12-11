@@ -298,6 +298,51 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
 }
 
+/// The dominator tree as Euler-tour intervals: `dominates(a, b)` in O(1) instead of a walk
+/// up the idom chain, which made the latch passes quadratic in the block count (a program
+/// of many guarded buffer accesses has thousands of blocks).
+struct DomTree {
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+}
+
+impl DomTree {
+    fn new(idom: &[usize]) -> Self {
+        let n = idom.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in 0..n {
+            if b != 0 && idom[b] != usize::MAX {
+                children[idom[b]].push(b);
+            }
+        }
+        let (mut tin, mut tout) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+        let mut clock = 0u32;
+        let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+        while let Some(&mut (b, ref mut k)) = stack.last_mut() {
+            if *k == 0 {
+                tin[b] = clock;
+                clock += 1;
+            }
+            if *k < children[b].len() {
+                let child = children[b][*k];
+                *k += 1;
+                stack.push((child, 0));
+            } else {
+                tout[b] = clock;
+                stack.pop();
+            }
+        }
+        Self { tin, tout }
+    }
+
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.tin[a] != u32::MAX
+            && self.tin[b] != u32::MAX
+            && self.tin[a] <= self.tin[b]
+            && self.tout[b] <= self.tout[a]
+    }
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -1786,13 +1831,15 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
-        let analysis = self.analyze();
-        let split = self.split_shared_latches(&analysis.0, &analysis.2);
+        let (rpo, preds, idom) = self.analyze();
+        let dom = DomTree::new(&idom);
+        let split = self.split_shared_latches(&rpo, &dom);
         if split {
-            let analysis = self.analyze();
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            let (rpo, preds, idom) = self.analyze();
+            let dom = DomTree::new(&idom);
+            self.unify_latches(&rpo, &preds, &dom);
         } else {
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            self.unify_latches(&rpo, &preds, &dom);
         }
     }
 
@@ -1801,24 +1848,15 @@ impl Module {
     /// gets a latch block of its own for the outer loop, so each loop has
     /// one. dxil-spirv's structurizer never finished on a compute program
     /// with such a block. Returns whether any latch was split.
-    fn split_shared_latches(&mut self, rpo: &[usize], idom: &[usize]) -> bool {
+    fn split_shared_latches(&mut self, rpo: &[usize], dom: &DomTree) -> bool {
         let mut changed = false;
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
         for &u in rpo {
             let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else { continue };
-            if t == f || !dominates(t, u) || !dominates(f, u) {
+            if t == f || !dom.dominates(t, u) || !dom.dominates(f, u) {
                 continue;
             }
             // The outer header dominates the inner one.
-            let outer_is_t = dominates(t, f);
+            let outer_is_t = dom.dominates(t, f);
             let outer = if outer_is_t { t } else { f };
             let latch = self.new_block();
             self.terminate(latch, Term::Br(outer));
@@ -1844,18 +1882,9 @@ impl Module {
     /// have (LLVM's loop-simplify). dxil-spirv's structurizer never finished
     /// on compute programs with such a header (the title's
     /// irradiance cache shading).
-    fn unify_latches(&mut self, rpo: &[usize], preds: &[Vec<usize>], idom: &[usize]) {
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
+    fn unify_latches(&mut self, rpo: &[usize], preds: &[Vec<usize>], dom: &DomTree) {
         for &h in rpo {
-            let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
+            let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dom.dominates(h, u)).collect();
             back.sort_unstable();
             back.dedup();
             if back.len() < 2 {
@@ -2545,6 +2574,40 @@ mod tests {
             w_ref.align();
             let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn dom_tree_matches_the_chain_walk() {
+        let mut state = 0x1234_5678u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..200 {
+            let n = 1 + next(40);
+            // A random idom array: idom[0] unused; each b points to an earlier block (a tree).
+            let mut idom = vec![usize::MAX; n];
+            for b in 1..n {
+                idom[b] = next(b);
+            }
+            let dom = DomTree::new(&idom);
+            let walk = |a: usize, mut b: usize| loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 || idom[b] == usize::MAX {
+                    return false;
+                }
+                b = idom[b];
+            };
+            for a in 0..n {
+                for b in 0..n {
+                    assert_eq!(dom.dominates(a, b), walk(a, b), "idom {idom:?}: {a} vs {b}");
+                }
+            }
         }
     }
 

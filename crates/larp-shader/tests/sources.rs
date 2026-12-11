@@ -184,7 +184,7 @@ fn core_reaches_scoped_only_at_known_sites() {
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
-        ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
+        ("emit/lower.rs", "ray_queries: FxHashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
         ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
