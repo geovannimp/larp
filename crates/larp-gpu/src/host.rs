@@ -11299,8 +11299,9 @@ impl Host {
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
+        let list = list.cast()?;
         self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.ExecuteCommandLists(&[Some(list)]);
             // The list is sent: its fence failing now leaves no way to know when
             // it is done, and it must not be retired against an earlier fence
             // or its allocator reused.
@@ -11309,8 +11310,7 @@ impl Host {
                     "frame generation's list was sent but its fence could not be signalled ({e})"
                 ));
             }
-            Ok(())
-        })?;
+        });
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
     }

@@ -1208,7 +1208,7 @@ mod tests {
         read_all_at(&OpenOptions::new().read(true).open(dir.0.join("index.bin")).expect("open index"), &mut record, HEADER).expect("read record");
         record[KEY + 8..KEY + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         record[KEY + 12..KEY + 16].copy_from_slice(&u32::MAX.to_le_bytes());
-        let own = zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]);
+        let own = crc32(&record[..INDEX_RECORD - 4]);
         record[INDEX_RECORD - 4..].copy_from_slice(&own.to_le_bytes());
         write_all_at(&OpenOptions::new().write(true).open(dir.0.join("index.bin")).expect("open index"), &record, HEADER).expect("write record");
 
