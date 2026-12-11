@@ -79,7 +79,6 @@ struct Provider {
     /// Kept for the process's lifetime: an initialised provider is never
     /// unloaded.
     _library: Library,
-    init: InitExt,
     create: CreateFeature,
     evaluate: EvaluateFeature,
     release: ReleaseFeature,
@@ -201,7 +200,7 @@ fn load(device: &ID3D12Device) -> Result<Provider, String> {
         ));
     }
     let cap = reported_cap(populate);
-    Ok(Provider { _library: library, init, create, evaluate, release, populate, cap })
+    Ok(Provider { _library: library, create, evaluate, release, populate, cap })
 }
 
 /// The provider's cap: its `DLSSG.MultiFrameCountMax` after a successful

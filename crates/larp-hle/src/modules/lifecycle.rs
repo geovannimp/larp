@@ -509,6 +509,7 @@ fn end() {
     crate::playtime::checkpoint();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
+    larp_gpu::shutdown_xefg();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

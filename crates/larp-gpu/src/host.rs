@@ -3365,6 +3365,21 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// Streamline's frame generation may start only when the explicit XeSS
+/// proxy does not own presentation: a forced backend never overrides it.
+fn streamline_starts(xefg: bool, forced: bool) -> bool {
+    !xefg && forced
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_rejects_other_latency_and_present_owners_in_the_host() {
+    assert!(!streamline_starts(true, true));
+    assert!(!streamline_starts(true, false));
+    assert!(streamline_starts(false, true));
+    assert!(!streamline_starts(false, false));
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -3430,7 +3445,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // XeSS Frame Generation owns the presentation instead: no second owner.
+        if streamline_starts(crate::dlssfg::xefg_requested(), crate::slfg::backend_streamline()) {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
@@ -3468,12 +3484,20 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+        // XeSS's proxy is made later, over the plain direct queue.
+        let direct = || {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
-            })?,
+            })
+        };
+        let queue: ID3D12CommandQueue = if crate::dlssfg::xefg_requested() {
+            direct()?
+        } else {
+            match crate::slfg::device_made(&device) {
+                Some(queue) => queue,
+                None => direct()?,
+            }
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::COMPUTE_TYPE,
@@ -10693,8 +10717,13 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
-    pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+    pub(crate) fn execute(&self, runs: &[&HostList]) -> bool {
+        // False when an XeSS consumer list was refused before sending: the
+        // caller re-records the base frame.
+        !matches!(
+            self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]),
+            SubmitOutcome::Rejected
+        )
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -11208,8 +11237,9 @@ impl Host {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true, false, queue, after)
         };
-        let Some((submitted, sent)) = sent else {
-            // (Not reached: a submission sent ahead always comes back.)
+        let SubmitOutcome::Late(submitted, sent) = sent else {
+            // (A title submission has no XeSS consumer list; a rejected one
+            // still sends nothing and its lists go back unused.)
             crate::list::recycle(lists, &order);
             return;
         };
@@ -11297,6 +11327,40 @@ impl Host {
         })
     }
 
+    /// Signals the XeSS proxy's completion fence on the graphics queue under
+    /// `graphics_queue_lock`: no concurrent `ExecuteCommandLists` or
+    /// `Present` can race the signal inside the display driver.
+    pub(crate) fn signal_xefg_queue(&self, fence: &ID3D12Fence, value: u64) -> bool {
+        self.with_queue(crate::queues::GRAPHICS, |queue| {
+            // SAFETY: our queue and the proxy's private fence.
+            unsafe { queue.Signal(fence, value) }.is_ok()
+        })
+    }
+
+    /// Presents `swap_chain`, the XeSS proxy, holding `graphics_queue_lock`
+    /// for the whole call. A tearing present the SDK refuses once is tried
+    /// again without `DXGI_PRESENT_ALLOW_TEARING`; only the final result
+    /// counts.
+    fn present_swap_chain_xefg(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        xefg: &mut crate::xefg::Presentation,
+        token: Option<crate::reflex::XellFrame>,
+    ) -> windows::core::HRESULT {
+        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            xefg.present_timed(token, || {
+                let flags = present_flags();
+                // SAFETY: valid proxy swap chain created on `self.queues[GRAPHICS]`.
+                let mut result = unsafe { swap_chain.Present(0, flags) };
+                if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
+                    // SAFETY: the same proxy, a plain present this time.
+                    result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+                }
+                result
+            })
+        })
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         let list = list.cast()?;
@@ -11352,11 +11416,26 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> OwnOutcome {
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // As in `submit`: a consumer list whose producer was superseded is
+        // not sent. Nothing has been booked or handed to the card yet.
+        let consumer = if let Some((consumer, expected)) = xefg_consumer_for(&[list]) {
+            let ordering = xefg_ordering(xefg_tracker(), expected, crate::queues::GRAPHICS, consumer, 0);
+            if !ordering.accepted {
+                drop(submitted);
+                return OwnOutcome::Rejected;
+            }
+            if let Some(wait) = ordering.wait {
+                self.order(crate::queues::GRAPHICS, wait, crate::queues::WHY_SHARED);
+            }
+            Some(ordering.next)
+        } else {
+            None
+        };
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -11378,6 +11457,10 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        if let Some(next) = consumer {
+            // Future compute writes go behind this consumption.
+            xefg_consumed(next, fence);
+        }
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
@@ -11404,7 +11487,7 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        number
+        OwnOutcome::Sent(number)
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -11460,7 +11543,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
-    ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+    ) -> SubmitOutcome<'a> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11481,6 +11564,24 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // XeSS: a present copy list whose producer is no longer the tracked
+        // recording is never sent. The caller re-records the base frame;
+        // this is decided before any bookkeeping or card work.
+        let consumer = if let Some((consumer, expected)) = xefg_consumer_for(runs) {
+            let ordering = xefg_ordering(xefg_tracker(), expected, queue, consumer, 0);
+            if !ordering.accepted {
+                drop(submitted);
+                return SubmitOutcome::Rejected;
+            }
+            if let Some(wait) = ordering.wait {
+                self.order(queue, wait, crate::queues::WHY_SHARED);
+            }
+            Some(ordering.next)
+        } else {
+            None
+        };
+        let track_xefg = crate::dlssfg::xefg_requested();
+        let mut producer = None;
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11737,6 +11838,11 @@ impl Host {
                 if native.is_some() && list.anr_inputs.load(Ordering::Relaxed) {
                     anr_recording = list.id();
                 }
+                // Leave a mark alone unless this native recording will run.
+                // If the batch has multiple producers, the last supersedes the others.
+                if track_xefg && native.is_some() {
+                    producer = xefg_producer_for(list.id()).or(producer);
+                }
                 lists.push(native);
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -11908,6 +12014,11 @@ impl Host {
             self.order(queue, order.wait_for(queue), crate::queues::WHY_SHARED);
             order
         });
+        // The same queue is FIFO. A producer on the other queue must wait
+        // for the preceding write or graphics consumption of the input copies.
+        if let Some(wait) = producer.and_then(|_| xefg_producer_wait(xefg_tracker(), queue)) {
+            self.order(queue, wait, crate::queues::WHY_SHARED);
+        }
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -11984,8 +12095,20 @@ impl Host {
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
             };
+            // The producer can be consumed by future present copies; the
+            // consumer, once signalled, by future compute writes.
+            if let Some(recording) = producer {
+                xefg_inputs_sent(XefgInputOrder {
+                    recording,
+                    queue,
+                    fence,
+                });
+            }
+            if let Some(next) = consumer {
+                xefg_consumed(next, fence);
+            }
             working(was_working);
-            return Some((submitted, sent));
+            return SubmitOutcome::Late(submitted, sent);
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -12006,12 +12129,14 @@ impl Host {
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
         let mut base = 0;
+        let mut signalled = 0;
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base).and_then(|value| {
+                    signalled = value;
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -12111,6 +12236,16 @@ impl Host {
             *order = AnrInputOrder { recording: anr_recording, queue, fence: submitted[queue] };
         }
         let _ = &firsts;
+        if let Some(recording) = producer {
+            xefg_inputs_sent(XefgInputOrder {
+                recording,
+                queue: crate::queues::GRAPHICS,
+                fence: signalled,
+            });
+        }
+        if let Some(next) = consumer {
+            xefg_consumed(next, signalled);
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -12203,7 +12338,7 @@ impl Host {
         drop(submitted);
         bury(this_submission);
         working(was_working);
-        None
+        SubmitOutcome::Waited
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -12636,6 +12771,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        discard_xefg_recording(self.id());
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -15456,7 +15592,10 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 struct Presenter {
-    swap_chain: IDXGISwapChain3,
+    /// Empty while retrying XeSS destruction after releasing the proxy reference.
+    swap_chain: Option<IDXGISwapChain3>,
+    /// The XeSS proxy's SDK state; the swap chain above is the SDK's own then.
+    xefg: Option<crate::xefg::Presentation>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -15467,6 +15606,371 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+}
+
+impl Presenter {
+    fn retire_xefg(&mut self) -> Option<()> {
+        self.xefg.as_mut()?.shutdown(|| drop(self.swap_chain.take()))
+    }
+}
+
+/// Keep the presenter and the resources held by its command lists until
+/// shutdown completes; `None` means the retry must be deferred.
+pub(crate) fn retire_presenter<T>(
+    presenter: &mut Option<T>,
+    shutdown: impl FnOnce(&mut T) -> Option<()>,
+) -> Option<()> {
+    shutdown(presenter.as_mut()?)?;
+    *presenter = None;
+    Some(())
+}
+
+/// A frame-generation producer's recording and, once sent, its queue and
+/// fence. `recording` is exactly `HostList::id()`, whose ids rise on every
+/// reset, so a reused list never matches an older producer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct XefgInputOrder {
+    pub(crate) recording: u64,
+    pub(crate) queue: usize,
+    pub(crate) fence: u64,
+}
+
+/// What sending an XeSS consumer list needs: whether its producer is still
+/// the tracked one, the cross-queue wait, and the tracker once the consumer
+/// list has been signalled (future compute writes wait for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XefgOrdering {
+    accepted: bool,
+    wait: Option<u64>,
+    next: XefgInputOrder,
+}
+
+fn xefg_ordering(
+    tracker: XefgInputOrder,
+    expected: u64,
+    queue: usize,
+    consumer: u64,
+    fence: u64,
+) -> XefgOrdering {
+    // A different (or no) producer means a dispatch superseded the inputs:
+    // the present goes through the proxy without tags and resets history.
+    let accepted = expected != 0 && tracker.recording == expected;
+    XefgOrdering {
+        accepted,
+        // Same queue: submission order is FIFO. Distinct queues need the
+        // producer's actual fence signalled before the consumer is sent.
+        wait: (accepted && tracker.queue != queue).then_some(tracker.fence),
+        next: XefgInputOrder {
+            recording: consumer,
+            queue,
+            fence,
+        },
+    }
+}
+
+/// Before a matched producer overwrites the reused input copies, wait for
+/// the graphics consumption of the previous frame when it is on another
+/// queue. Same queue: FIFO. An empty tracker waits for nothing.
+fn xefg_producer_wait(tracker: XefgInputOrder, queue: usize) -> Option<u64> {
+    (tracker.recording != 0 && tracker.queue != queue).then_some(tracker.fence)
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        discard_xefg_recording(self.id());
+    }
+}
+
+/// Every recording with XeSS input copies, until submitted or discarded.
+#[derive(Default)]
+struct XefgProducers(Vec<u64>);
+
+impl XefgProducers {
+    fn mark(&mut self, recording: u64) {
+        if !self.0.contains(&recording) {
+            self.0.push(recording);
+        }
+    }
+
+    fn take(&mut self, recording: u64) -> bool {
+        let Some(index) = self.0.iter().position(|&id| id == recording) else { return false };
+        self.0.swap_remove(index);
+        true
+    }
+}
+
+static XEFG_PRODUCERS: Mutex<XefgProducers> = Mutex::new(XefgProducers(Vec::new()));
+/// The present copy list that must be ordered behind a producer:
+/// `(consumer list id, expected producer recording)`.
+static XEFG_CONSUMER: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+/// The producer/consumer tracker future XeSS submissions are ordered by.
+static XEFG_ORDER: Mutex<XefgInputOrder> = Mutex::new(XefgInputOrder {
+    recording: 0,
+    queue: 0,
+    fence: 0,
+});
+
+/// Marks `list`, which recorded this frame's depth and motion copies, as
+/// the XeSS producer.
+pub(crate) fn mark_xefg_producer(list: &HostList) -> u64 {
+    let recording = list.id();
+    XEFG_PRODUCERS.lock().unwrap_or_else(|e| e.into_inner()).mark(recording);
+    recording
+}
+
+fn discard_xefg_recording(recording: u64) {
+    // The startup selection stays set while the proxy is paused or retiring:
+    // even then a recorded producer still needs to be ordered if it runs.
+    if crate::dlssfg::xefg_requested() {
+        xefg_producer_for(recording);
+    }
+}
+
+/// Marks `list`, the present's copy list, as the XeSS consumer of the
+/// inputs `producer` recorded.
+pub(crate) fn mark_xefg_consumer(list: &HostList, producer: u64) {
+    *XEFG_CONSUMER.lock().unwrap_or_else(|e| e.into_inner()) = Some((list.id(), producer));
+}
+
+fn xefg_producer_for(recording: u64) -> Option<u64> {
+    XEFG_PRODUCERS.lock().unwrap_or_else(|e| e.into_inner()).take(recording).then_some(recording)
+}
+
+fn xefg_consumer_for(runs: &[&HostList]) -> Option<(u64, u64)> {
+    if !crate::dlssfg::xefg_requested() {
+        return None;
+    }
+    let mut marked = XEFG_CONSUMER.lock().unwrap_or_else(|e| e.into_inner());
+    let (recording, producer) = (*marked)?;
+    if !runs.iter().any(|run| run.id() == recording) {
+        return None;
+    }
+    *marked = None;
+    Some((recording, producer))
+}
+
+fn xefg_tracker() -> XefgInputOrder {
+    *XEFG_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn xefg_inputs_sent(order: XefgInputOrder) {
+    *XEFG_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = order;
+}
+
+/// The consumption entry `next` with the signal its list actually got.
+fn xefg_consumed(next: XefgInputOrder, fence: u64) {
+    xefg_inputs_sent(XefgInputOrder { fence, ..next });
+}
+
+/// A rejected consumer list's submission result: explicit, never `None`,
+/// which means a synchronous submission elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnOutcome {
+    Sent(u64),
+    Rejected,
+}
+
+/// The named pass, a base-only pass (including a retake), or no submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentAttempt {
+    Tagged(crate::reflex::XellFrame),
+    Base,
+    Skip,
+}
+
+impl PresentAttempt {
+    fn token(self) -> Option<crate::reflex::XellFrame> {
+        match self {
+            Self::Tagged(token) => Some(token),
+            Self::Base | Self::Skip => None,
+        }
+    }
+}
+
+/// The gate is evaluated on the open recording before asking for any send.
+/// A stale consumer sends nothing and gets one untagged retake; a terminal
+/// refusal cannot send or Present at all.
+fn run_present<S, R, T, U>(
+    mut attempt: PresentAttempt,
+    state: &mut S,
+    mut record: impl FnMut(&mut S, PresentAttempt) -> (crate::xefg::PresentGate, R),
+    discard: impl FnOnce(&mut S),
+    mut submit: impl FnMut(&mut S, R) -> Option<T>,
+    present: impl FnOnce(&mut S, T) -> U,
+) -> Option<U> {
+    while attempt != PresentAttempt::Skip {
+        let (gate, recording) = record(state, attempt);
+        if gate == crate::xefg::PresentGate::Retire {
+            discard(state);
+            return None;
+        }
+        if let Some(submitted) = submit(state, recording) {
+            return Some(present(state, submitted));
+        }
+        attempt = match attempt {
+            PresentAttempt::Tagged(_) => PresentAttempt::Base,
+            _ => PresentAttempt::Skip,
+        };
+    }
+    None
+}
+
+/// What [`Host::submit`] did.
+enum SubmitOutcome<'a> {
+    /// Sent ahead and not waited for.
+    Late(std::sync::MutexGuard<'a, [u64; 2]>, Sent),
+    /// Sent synchronously and waited for.
+    Waited,
+    /// An XeSS consumer list no longer matched its producer: nothing sent.
+    Rejected,
+}
+
+#[cfg(test)]
+mod xefg_order_tests {
+    use super::{PresentAttempt, XefgInputOrder, run_present, xefg_ordering, xefg_producer_wait};
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn xefg_rejected_consumer_still_presents_base_frame() {
+        use crate::reflex::XellFrame;
+        use crate::xefg::PresentGate;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Recorded(bool),
+            Rejected,
+            SentBase,
+            Presented,
+        }
+        let mut effects = Vec::new();
+        let present = run_present(
+            PresentAttempt::Tagged(XellFrame::new(1, 9)),
+            &mut effects,
+            |effects, attempt| {
+                let tagged = attempt.token().is_some();
+                effects.push(Event::Recorded(tagged));
+                (PresentGate::Presenting, tagged)
+            },
+            |_| panic!("a stale input is not terminal"),
+            |effects, tagged| {
+                if tagged {
+                    effects.push(Event::Rejected);
+                    return None;
+                }
+                effects.push(Event::SentBase);
+                Some(())
+            },
+            |effects, ()| effects.push(Event::Presented),
+        );
+        assert_eq!(present, Some(()));
+        assert_eq!(effects, [Event::Recorded(true), Event::Rejected, Event::Recorded(false), Event::SentBase, Event::Presented]);
+    }
+
+    #[test]
+    fn xefg_terminal_gate_discards_the_unsent_recording() {
+        use crate::reflex::XellFrame;
+        use crate::xefg::PresentGate;
+        for (start, discarded) in [(PresentAttempt::Tagged(XellFrame::new(1, 9)), 1), (PresentAttempt::Skip, 0)] {
+            let mut discards = 0;
+            assert_eq!(
+                run_present(
+                    start,
+                    &mut discards,
+                    |_, _| (PresentGate::Retire, ()),
+                    |discards| *discards += 1,
+                    |_, ()| -> Option<()> { panic!("a terminal list must not be submitted") },
+                    |_, ()| panic!("a terminal list must not be presented"),
+                ),
+                None,
+            );
+            assert_eq!(discards, discarded);
+        }
+    }
+
+    #[test]
+    fn xefg_overlapping_recordings_both_order_their_submissions() {
+        let mut marked = super::XefgProducers::default();
+        marked.mark(7);
+        marked.mark(8);
+        marked.mark(9);
+        assert!(marked.take(9)); // This recording was discarded.
+        assert!(!marked.take(6));
+        let mut tracker = XefgInputOrder { recording: 5, queue: GRAPHICS, fence: 20 };
+        for (recording, queue, fence, preceding) in [(7, COMPUTE, 21, 20), (8, GRAPHICS, 22, 21)] {
+            assert!(marked.take(recording));
+            assert_eq!(xefg_producer_wait(tracker, queue), Some(preceding));
+            tracker = XefgInputOrder { recording, queue, fence };
+            assert!(!marked.take(recording));
+        }
+        assert_eq!(tracker.recording, 8);
+        assert!(!marked.take(9));
+    }
+
+    #[test]
+    fn xefg_orders_producer_and_consumer() {
+        let tracker = XefgInputOrder {
+            recording: 7,
+            queue: COMPUTE,
+            fence: 3,
+        };
+        // Distinct queues: the consumer waits for the producer's fence, and
+        // the tracker becomes the graphics consumption.
+        let crossing = xefg_ordering(tracker, 7, GRAPHICS, 9, 4);
+        assert!(crossing.accepted);
+        assert_eq!(crossing.wait, Some(3));
+        assert_eq!(
+            crossing.next,
+            XefgInputOrder {
+                recording: 9,
+                queue: GRAPHICS,
+                fence: 4
+            }
+        );
+        // Same queue: FIFO, no wait.
+        let same = xefg_ordering(tracker, 7, COMPUTE, 9, 4);
+        assert!(same.accepted);
+        assert_eq!(same.wait, None);
+        // A superseded producer, or none at all, is stale.
+        for (expected, tracker) in [
+            (8, tracker),
+            (7, XefgInputOrder::default()),
+            (0, tracker),
+        ] {
+            let stale = xefg_ordering(tracker, expected, GRAPHICS, 9, 4);
+            assert!(!stale.accepted);
+            assert_eq!(stale.wait, None);
+        }
+
+        // Frame N+1's producer (compute) must wait for frame N's graphics
+        // consumption before it overwrites the reused input copies.
+        let consumption = XefgInputOrder {
+            recording: 9,
+            queue: GRAPHICS,
+            fence: 4,
+        };
+        assert_eq!(xefg_producer_wait(consumption, COMPUTE), Some(4));
+        // Same queue: submission order is enough.
+        assert_eq!(xefg_producer_wait(consumption, GRAPHICS), None);
+        // Nothing tracked: no wait.
+        assert_eq!(xefg_producer_wait(XefgInputOrder::default(), COMPUTE), None);
+    }
+}
+
+/// A proxy whose creation failed after the SDK may have taken the window.
+/// No native chain is made while it is here; its teardown is retried at each
+/// present (and at exit), and the retained state is never dropped partially.
+static RETIRING_XEFG: Mutex<Option<crate::xefg::Presentation>> = Mutex::new(None);
+
+/// Retires a half-built proxy, if any. False while it still owns the window
+/// and its work, so no replacement swap chain may be made yet.
+fn retire_failed_xefg() -> bool {
+    let mut slot = RETIRING_XEFG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(presenter) = slot.as_mut() else {
+        return true;
+    };
+    if presenter.shutdown(|| ()).is_some() {
+        *slot = None;
+    }
+    slot.is_none()
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -18075,6 +18579,38 @@ mod execute_own_retirement_tests {
 }
 
 impl Host {
+    /// Retires the XeSS proxy at an orderly exit: disable, fence the
+    /// initialization queue, release the proxy, destroy both contexts.
+    /// A retirement that still owns work is left to the process's exit.
+    pub(crate) fn shutdown_xefg(&self) {
+        // Exit may be requested on a thread needed by an in-progress Present.
+        // Let the OS reclaim the owners instead of waiting for that thread.
+        let mut presenter = match self.presenter.try_lock() {
+            Ok(presenter) => presenter,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                tracing::warn!("XeSS frame generation: present still owns the proxy at exit; the OS reclaims it");
+                return;
+            }
+        };
+        // A proxy kept after a failed setup is torn down first; a failure here
+        // leaves it to process exit, never to a partial drop.
+        if !retire_failed_xefg() {
+            tracing::warn!(
+                "XeSS frame generation: a failed proxy was not retired at exit; the OS reclaims it"
+            );
+        }
+        if presenter.as_ref().is_none_or(|p| p.xefg.is_none()) {
+            return;
+        }
+        let retired = retire_presenter(&mut presenter, Presenter::retire_xefg);
+        if retired.is_none() {
+            tracing::warn!(
+                "XeSS frame generation: the proxy was not retired at exit; the OS reclaims it"
+            );
+        }
+    }
+
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`), at the selected output size or, without an
@@ -18088,6 +18624,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        xell: Option<crate::reflex::XellFrame>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -18138,26 +18675,38 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::xefg::exiting() {
+            return None;
+        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        if let Some(p) = presenter.as_ref()
-            // IsWindow alone can succeed for a recycled handle.
-            && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
-        {
-            tracing::warn!(
-                hwnd = format_args!("{:p}", p.hwnd.0),
-                frame,
-                "swap chain: its window was destroyed; making it again for the title's current window"
-            );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // Also retire windows whose destruction we did not observe.
-            window_destroyed(p.hwnd.0);
-            *presenter = None;
+        let window_changed = presenter.as_ref().is_some_and(|p| {
+            !window_alive(p.hwnd) || SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize
+        });
+        let xefg_retiring = presenter.as_mut().and_then(|p| p.xefg.as_mut())
+            .is_some_and(|xefg| xefg.retire_for_output(format));
+        if window_changed || xefg_retiring {
+            retire_presenter(&mut presenter, |p| {
+                if p.xefg.is_some() {
+                    p.retire_xefg()?;
+                } else {
+                    settle_now(WHY_SYNC);
+                    crate::dlssfg::before_resize();
+                    crate::slfg::resizing();
+                }
+                if window_changed {
+                    tracing::warn!(
+                        hwnd = format_args!("{:p}", p.hwnd.0),
+                        frame,
+                        "swap chain: its window was destroyed; making it again for the title's current window"
+                    );
+                    // Also retire windows whose destruction we did not observe.
+                    window_destroyed(p.hwnd.0);
+                }
+                Some(())
+            })?;
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -18169,15 +18718,22 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        let swap_chain = p.swap_chain.as_ref()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+            // SAFETY: both paths wait for the graphics work that uses these
+            // buffers. No GetBuffer reference is kept between presents.
+            let resize = || unsafe { swap_chain.ResizeBuffers(buffers(), width, height, format, swap_chain_flags()) };
+            let resized = match p.xefg.as_mut() {
+                Some(xefg) => match xefg.resize(resize) {
+                    crate::xefg::Resize::Resized(result) => result,
+                    crate::xefg::Resize::Deferred | crate::xefg::Resize::Retire => return None,
+                },
+                None => {
+                    settle_now(WHY_SYNC);
+                    crate::dlssfg::before_resize();
+                    crate::slfg::resizing();
+                    resize()
+                }
             };
             match resized {
                 Ok(()) => {
@@ -18186,7 +18742,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::apply_swap_chain(swap_chain, format);
                     tracing::info!(
                         width,
                         height,
@@ -18197,161 +18753,225 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
+                    if p.xefg.is_some() && matches!(e.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET) {
+                        fail(format_args!("the XeSS proxy could not be resized ({e})"));
+                    }
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
                     return None;
                 }
             }
         }
+        if let Some(xefg) = p.xefg.as_mut() {
+            // A deferred resize can cease to be needed if the old size returns.
+            xefg.resume_timing();
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        let xefg_selected = crate::dlssfg::xefg_requested();
+        let streamline = !xefg_selected && crate::slfg::live();
+        if !xefg_selected && !streamline {
+            let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+            if crate::dlssfg::present(self, swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
         }
-        // SAFETY: our swap chain, list and a live source texture.
-        unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
-            };
-            // Sent ahead ([`late`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
-            let mut air = 0;
-            let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
-                    list.close();
-                    p.ahead.push((list, 0));
-                    Some(p.ahead.len() - 1)
-                })
-            } else {
-                None
-            };
-            let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
-            };
-            copy.reset();
-            let list = &copy.list;
-            // Its card time under its own name; it goes with the
-            // submission made of it below (`crate::cardzones::layer`).
-            crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+        let mut inputs = if xefg_selected { crate::dlssfg::take_xefg_inputs() } else { None };
+        let start = p.xefg.as_mut().map_or(PresentAttempt::Base, |xefg| xefg.name_present(xell));
+        // Consume the HUD-less capture even when this frame has to pass through.
+        let mut hudless = p.xefg.as_ref().and_then(|_| crate::hudless::presented_for_xefg(texture));
+        if start == PresentAttempt::Skip {
+            return None;
+        }
+        // SAFETY: our swap chain and buffers under the presenter lock.
+        let back: ID3D12Resource = match unsafe { swap_chain.GetBuffer(swap_chain.GetCurrentBackBufferIndex()) } {
+            Ok(back) => back,
+            Err(e) if p.xefg.is_some() && matches!(e.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET) => {
+                fail(format_args!("the XeSS proxy's back buffer is unavailable ({e})"));
             }
-            crate::barriers::record_textures(list, &read);
-            // The picture: the first plane, then the others over it. With
-            // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
-            };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+            Err(_) => return None,
+        };
+        // Sent ahead unless the frame is read back at once. The retake
+        // uses the same list: the rejected recording was not sent.
+        let mut air = 0;
+        let slot = if late() && !read_now {
+            let finished = FINISHED.load(Ordering::Acquire);
+            air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let list = self.new_list().ok()?;
+                list.close();
+                p.ahead.push((list, 0));
+                Some(p.ahead.len() - 1)
+            })
+        } else {
+            None
+        };
+        let (copy, mut sent_slot) = if let Some(i) = slot {
+            let (list, stamp) = &mut p.ahead[i];
+            (&*list, Some(stamp))
+        } else {
+            (&p.copy, None)
+        };
+        let list = &copy.list;
+        let drawn = !whole || !over.is_empty();
+        let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+            // SAFETY: an open copy list and its live back buffer.
+            unsafe { list.ResourceBarrier(&[transition(&back, *state, next)]) };
+            *state = next;
+        };
+        run_present(
+            start,
+            &mut p.xefg,
+            |xefg, attempt| {
+                copy.reset();
+                crate::cardzones::layer(list, false, "layer: the present's copy");
+                // A rejected consumer is recorded anew against the title's
+                // current layouts, not the ones from the rejected recording.
+                let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+                let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+                for plane in &over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    read.extend(there);
+                    unread.extend(from);
                 }
+                crate::barriers::record_textures(list, &read);
+                let mut state = D3D12_RESOURCE_STATE_PRESENT;
+                if whole {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    // SAFETY: open list and size-matched textures in their copy states.
+                    unsafe { list.CopyResource(&back, texture) };
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if !whole {
+                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    }
+                }
+                let gate = xefg.as_mut().map_or(crate::xefg::PresentGate::Presenting, |xefg| {
+                    use crate::dlssfg::XefgHudless;
+                    // A stretched picture's vectors would have to be rescaled.
+                    let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
+                    let token = attempt.token().filter(|_| !read_now && !stretched);
+                    let source = token.and_then(|_| {
+                        hudless.take().filter(|texture| {
+                            // SAFETY: a live pre-UI capture.
+                            let desc = unsafe { texture.GetDesc() };
+                            whole && desc.Width == u64::from(width) && desc.Height == height && desc.Format == format
+                        }).map(XefgHudless::Captured).or_else(|| {
+                            // Tag the scene before the title's separate UI planes.
+                            (!over.is_empty()).then_some(XefgHudless::BeforeSeparatePlanes(&back))
+                        })
+                    });
+                    crate::dlssfg::tag_xefg(xefg, copy, frame, [width, height], inputs.take(), source, token)
+                });
+                (gate, (state, unread))
+            },
+            |_| {
+                // Discard SDK copies, including any partial tags. They
+                // cannot be sent without a validated producer dependency.
+                copy.close();
+                copy.reset();
+                copy.close();
+                crate::cardzones::layer_discard(list);
+            },
+            |xefg, (mut state, unread)| {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
-            }
-            let capture = crate::capture::wanted(frame)
-                .then(|| {
+                let capture = crate::capture::wanted(frame).then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
                     }
-                })
-                .flatten();
-            let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
-            if let Some((before, after)) = to_overlay {
-                debug_assert_eq!(before, state);
-                list.ResourceBarrier(&[transition(&back, before, after)]);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            // Diagnostics: rows for the pass recorder's flash detector.
-            #[cfg(feature = "diagnostics")]
-            let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
-            if let Some((before, after)) = to_present {
-                list.ResourceBarrier(&[transition(&back, before, after)]);
-            }
-            crate::cardzones::layer_close(list);
-            copy.close();
-            let flown = match slot {
-                Some(i) => {
+                }).flatten();
+                let overlay_shown = crate::overlay::shown();
+                let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
+                if let Some((before, after)) = to_overlay {
+                    debug_assert_eq!(before, state);
+                    to(&mut state, after);
+                }
+                let overlay = if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                #[cfg(feature = "diagnostics")]
+                let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+                #[cfg(feature = "diagnostics")]
+                let rows = crate::passrec::rows(list, texture, frame);
+                crate::barriers::record_textures(list, &unread);
+                if let Some((before, after)) = to_present {
+                    debug_assert_eq!(before, state);
+                    to(&mut state, after);
+                }
+                crate::cardzones::layer_close(list);
+                copy.close();
+                let submitted = if let Some(stamp) = sent_slot.as_deref_mut() {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
                         .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
-                    p.ahead[i].1 = flown;
-                    flown
+                    match self.execute_own(copy, textures) {
+                        OwnOutcome::Sent(flown) => {
+                            *stamp = flown;
+                            Some(flown)
+                        }
+                        OwnOutcome::Rejected => None,
+                    }
+                } else {
+                    self.execute(&[copy]).then_some(0)
+                };
+                let Some(flown) = submitted else {
+                    crate::cardzones::layer_discard(list);
+                    return None;
+                };
+                if let Some(xefg) = xefg {
+                    xefg.submitted(xell);
                 }
-                None => {
-                    self.execute(&[copy]);
-                    0
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::rows_sent(rows, flown);
+                if let Some(panel) = overlay {
+                    retire(panel);
                 }
-            };
-            #[cfg(feature = "diagnostics")]
-            crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
-            if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
-            }
-            {
+                if let Some((buffer, footprint)) = capture {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+                #[cfg(feature = "diagnostics")]
+                return Some((flown, probe));
+                #[cfg(not(feature = "diagnostics"))]
+                Some((flown, ()))
+            },
+            |xefg, (flown, probe)| {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
-                }
-                presented(self.present_swap_chain(&p.swap_chain));
-                if streamline {
-                    crate::slfg::after_present();
+                if let Some(xefg) = xefg {
+                    let result = self.present_swap_chain_xefg(swap_chain, xefg, start.token());
+                    if matches!(result, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET) {
+                        fail(format_args!("the XeSS proxy Present failed ({result:?})"));
+                    }
+                    crate::overlay::perf::presented_many(u64::from(xefg.presented(result)));
+                    presented(result);
+                } else {
+                    if streamline {
+                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    }
+                    presented(self.present_swap_chain(swap_chain));
+                    if streamline {
+                        crate::slfg::after_present();
+                    }
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
-            }
-            // The meter counts the title's frames, whatever the swap chain
-            // said of this one: its per-second sums are of the work done
-            // for them, and under frame generation a frame is counted
-            // before its present is made at all. What follows the swap
-            // chain is the count of presents ([`presented`]).
-            p.meter.frame(p.hwnd);
-            #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
-            #[cfg(not(feature = "diagnostics"))]
-            Some(false)
-        }
+                p.meter.frame(p.hwnd);
+                #[cfg(feature = "diagnostics")]
+                return probe.is_some_and(|b| crate::capture::black(&b));
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    let () = probe;
+                    false
+                }
+            },
+        )
     }
 
     fn presenter(
@@ -18364,6 +18984,11 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        // A failed XeSS setup may still own this window; present nothing until
+        // its proxy is torn down rather than make a second chain over it.
+        if !retire_failed_xefg() {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -18440,26 +19065,69 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // With Streamline's frame generation: through its factory proxy
-            // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+            // Finish fallible list setup before creating a proxy that would need retirement.
+            let copy = self.new_list()?;
+            copy.close();
+            let requested_xefg = crate::dlssfg::xefg_requested();
+            let mut retiring = None;
+            let xefg = if requested_xefg {
+                // The active adapter only: the SDK's own creation decides the
+                // rest. Wine/Proton is a supported target, so no host gate.
+                let eligible = self.is_amd() || self.is_discrete_nvidia();
+                match crate::xefg::Presentation::create(
+                    &factory,
+                    &self.device,
+                    &self.queues[crate::queues::GRAPHICS],
+                    hwnd,
+                    &desc,
+                    eligible,
+                ) {
+                    Ok(made) => Some(made),
+                    Err(crate::xefg::CreateFailure::Unavailable(reason)) => {
+                        tracing::warn!(%reason, "swap chain: XeSS Frame Generation unavailable; presenting natively");
+                        None
+                    }
+                    Err(crate::xefg::CreateFailure::Retiring(presenter, reason)) => {
+                        tracing::warn!(%reason, "swap chain: XeSS Frame Generation may still own the window; no replacement until its proxy is torn down");
+                        retiring = Some(presenter);
+                        None
+                    }
                 }
-                Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
-                }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+            } else {
+                None
             };
+            let (swap_chain, xefg) = if let Some((chain, presenter)) = xefg {
+                (Some(chain), Some(presenter))
+            } else if let Some(presenter) = retiring {
+                // A half-built proxy may own the window: keep it for the retry
+                // rather than make a second chain over it.
+                *RETIRING_XEFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(presenter);
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            } else {
+                // With Streamline's frame generation: through its factory proxy
+                // and on its queue proxy, so the swap chain is its proxy.
+                let proxied = if requested_xefg { None } else { crate::slfg::swap_chain_factory(&factory) };
+                let proxied = proxied.map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                });
+                let swap_chain = match proxied {
+                    Some(Ok(swap_chain)) => {
+                        crate::slfg::swap_chain_made(true, None);
+                        swap_chain
+                    }
+                    Some(Err(e)) => {
+                        crate::slfg::swap_chain_made(false, Some(&e));
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                    None => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                };
+                (Some(swap_chain), None)
+            };
+            let Some(swap_chain) = swap_chain else { unreachable!() };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -18497,8 +19165,6 @@ impl Host {
                 }
                 _ => {}
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
@@ -18508,7 +19174,8 @@ impl Host {
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
-                swap_chain,
+                swap_chain: Some(swap_chain),
+                xefg,
                 width,
                 height,
                 format,

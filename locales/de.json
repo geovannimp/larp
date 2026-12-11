@@ -338,7 +338,7 @@
         "setting.fov_third_vehicle.label": "Sichtfeld: Verfolger, Fahrzeug",
         "setting.frame_generation.about": "Zwischenbilder pro vom Titel gerendertem Bild: eins bis fünf (2x bis 6x; FSR und DittoSR erzeugen jeweils eins). Benötigt DLSS-, FSR- oder DittoSR-Upscaling.",
         "setting.frame_generation.label": "Frame-Generierung",
-        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS, AMD FSR, MVFG, das eigene Verfahren der Schicht (jede Karte, bis 6x), DittoSR (frame_gen=1 in seiner ini) oder ANR (separate Installation, mit dem eigenen Pacing der Schicht). Jeder funktioniert mit jedem Upscaler.",
+        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS, AMD FSR, MVFG, das eigene Verfahren der Schicht (jede Karte, bis 6x), DittoSR (frame_gen=1 in seiner ini) oder ANR (separate Installation, mit dem eigenen Pacing der Schicht). Jeder funktioniert mit jedem Upscaler. XeSS Frame Generation erzeugt 2x mit XeLL; ein Wechsel zu oder von ihm erfordert einen Neustart.",
         "setting.frame_generator.label": "Frame-Generator",
         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
@@ -443,6 +443,7 @@
         "setting.start_reason.rt_local_shadows": "der Titel übernimmt den Wert im Betrieb, zeichnet aber erst damit, wenn seine Renderer-Ressourcen neu erstellt sind",
         "setting.start_reason.upload_buffers": "GPU-Upload-Buffer des Hosts werden einmal bei der Geräteinitialisierung gewählt",
         "setting.start_reason.weather_fix": "der Hook wird einmal vor dem Start des Titels gesetzt",
+        "setting.start_reason.xefg": "Ein Wechsel zu oder von XeSS Frame Generation ändert die Swapchain.",
         "setting.subsurface_scatter_quality.about": "Qualität der Subsurface Scattering (Haut usw.).",
         "setting.subsurface_scatter_quality.label": "Subsurface Scattering",
         "setting.sync_interval.about": "Bildschirm-Refreshes pro Frame; wirkt nur bei FPS-Limit 0.",
@@ -576,6 +577,10 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "status.xefg_active": "XeSS Frame Generation ist aktiv ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation ist nicht verfügbar: {0}. Bilder werden ohne Frame-Generierung präsentiert.",
+        "status.xefg_starting": "Die XeSS-Frame-Generation-Swapchain wurde noch nicht initialisiert.",
+        "status.xefg_waiting": "XeSS Frame Generation wartet auf kompatible Upscaler-Eingaben."
     }
 }

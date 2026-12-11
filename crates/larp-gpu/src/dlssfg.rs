@@ -197,11 +197,27 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 5 ANR, 0 the default.
+/// 4 DittoSR, 5 ANR, 6 XeSS Frame Generation, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// ANR's value in [`ask_generator`]'s numbering.
 const ANR_ID: u32 = 5;
+
+/// XeSS Frame Generation, whose swap chain the SDK owns (#2422). It is a
+/// presentation choice, not a generator of the layer's pacer.
+const XEFG: u32 = 6;
+
+/// Whether the explicit XeSS proxy was selected. Only the proxy's own
+/// state then answers [`offered`], [`status`] and the frame counts.
+pub(crate) fn xefg_requested() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == XEFG
+}
+
+/// For the settings menu: whether XeSS Frame Generation is the chosen
+/// provider (its status is shown even on a row fixed by the environment).
+pub fn xefg_selected() -> bool {
+    xefg_requested()
+}
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -303,6 +319,9 @@ fn chosen() -> Generator {
 /// layer's, no camera hook, an old driver, no AMD runtime, no ANR provider,
 /// given up after failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    if xefg_requested() {
+        return Err("XeSS Frame Generation uses its own swap chain".to_owned());
+    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -319,25 +338,27 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
-    wanted().1
+    // The proxy makes one generated frame to each: 2x, whatever count was
+    // stored, and pass-through while it has not initialized.
+    if xefg_requested() && crate::xefg::ready() { count.min(1) } else { wanted().1 }
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 ANR; `None`:
-/// the default, DLSS where it can generate, else FSR), from any thread at
-/// any time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 ANR, 6 XeSS
+/// Frame Generation; `None`: the default, DLSS where it can generate, else
+/// FSR), from any thread at any time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
-        which.filter(|n| generator_of(*n).is_some()).unwrap_or(0),
+        which.filter(|n| *n == XEFG || generator_of(*n).is_some()).unwrap_or(0),
         Relaxed,
     );
 }
 
 /// For the settings menu: how frame generation stands against what was
-/// asked for, and which generator generates; empty while none is asked for.
+/// asked for, and which generator generates; XeSS also reports its fallback while Off.
 pub fn status() -> String {
     let asked = asked();
-    if asked == 0 {
-        return String::new();
+    if let Some(said) = proxy_or_off_status(xefg_requested(), asked, crate::xefg::status) {
+        return said;
     }
     // ANR, named, is answered by its own line: Streamline's status must not
     // stand for it (the two cannot run together).
@@ -384,6 +405,18 @@ pub fn status() -> String {
     said
 }
 
+fn proxy_or_off_status(xefg: bool, asked: u32, proxy_status: impl FnOnce() -> String) -> Option<String> {
+    if !xefg {
+        return (asked == 0).then(String::new);
+    }
+    let mut said = proxy_status();
+    if asked > 1 {
+        said.push(' ');
+        said.push_str(&larp_core::i18n::format("status.fg_most", &[&2]));
+    }
+    Some(said)
+}
+
 /// The version of FSR frame generation that runs: the one AMD's runtime
 /// named for the last context made, else the newest it offers, which it
 /// makes unless told otherwise.
@@ -401,6 +434,10 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // The proxy's frames are presented by the SDK, not by the native pacer.
+    if xefg_requested() {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -872,10 +909,16 @@ struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
+pub(crate) struct Inputs {
     copies: Arc<InputCopies>,
     /// The exact host-list recording that produced ANR's copies.
     anr_recording: Option<u64>,
+    /// The `HostList::id()` that recorded this frame's copies: the XeSS
+    /// present copy list is ordered behind its submission.
+    producer: u64,
+    /// The XeLL token of the frame the inputs were published for; the proxy
+    /// only tags a present that carries exactly this token.
+    xell: Option<crate::reflex::XellFrame>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -899,6 +942,14 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+pub(crate) fn take_xefg_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).take()
+}
+
+pub(crate) fn discard_xefg_inputs() {
+    drop(take_xefg_inputs());
+}
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -1030,8 +1081,13 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && streamline_requested_count() != 0) {
+    let xefg = xefg_requested();
+    let need_inputs = if xefg {
+        crate::xefg::ready() && asked() != 0
+    } else {
+        generated_each() != 0 || (crate::slfg::live() && streamline_requested_count() != 0)
+    };
+    if !need_inputs {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1062,9 +1118,15 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    // The list that recorded the copies is this frame's producer: XeSS's
+    // present list is ordered behind its submission and never reads copies
+    // a later dispatch overwrote.
+    let producer = if xefg { crate::host::mark_xefg_producer(list) } else { 0 };
     let inputs = Inputs {
         copies,
         anr_recording: anr.then(|| list.mark_anr_inputs()),
+        producer,
+        xell: None,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1118,6 +1180,10 @@ pub(crate) fn submitted(lists: &[This]) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            // The token is the submit thread's current frame, never one
+            // recorded with the commands: a loading frame or a failed XeLL
+            // sleep gives none, and the proxy presents through.
+            inputs.xell = crate::reflex::xefg_submitting();
             *submitted = Some(inputs);
         }
     }
@@ -1241,6 +1307,221 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// The source of a pre-overlay image on the present list.
+pub(crate) enum XefgHudless<'a> {
+    Captured(Arc<ID3D12Resource>),
+    BeforeSeparatePlanes(&'a ID3D12Resource),
+}
+
+/// Check the raw constants before bounding the jitter to the SDK's range.
+fn xefg_jitter(
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+) -> Option<[f32; 2]> {
+    view.iter()
+        .chain(projection)
+        .chain(&jitter)
+        .chain(&motion_scale)
+        .all(|value| value.is_finite())
+        .then(|| jitter.map(|value| value.clamp(-0.5, 0.5)))
+}
+
+fn xefg_regions_fit(
+    render: [u32; 2],
+    vectors: [u32; 2],
+    output: [u32; 2],
+    resources: [(u64, u32, i32); 2],
+) -> bool {
+    render == vectors
+        && render.into_iter().zip(output).all(|(render, out)| render != 0 && render <= out)
+        && [render, vectors].into_iter().zip(resources).all(|([w, h], (width, height, _))| {
+            u64::from(w) <= width && h <= height
+        })
+}
+
+/// Only the XeLL token published with these inputs may name this tag.
+fn xefg_input_token(
+    present: Option<crate::reflex::XellFrame>,
+    published: Option<crate::reflex::XellFrame>,
+) -> Option<crate::reflex::XellFrame> {
+    present.filter(|&token| Some(token) == published)
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_skips_stale_inputs_and_reseeds_after_a_gap() {
+    use crate::reflex::XellFrame;
+    use crate::xefg::{InputSignature, resets_history};
+    let frame = |epoch, id| Some(XellFrame::new(epoch, id));
+    // A loading/menu frame has no token, even with inputs published.
+    assert_eq!(xefg_input_token(None, frame(1, 9)), None);
+    // A different frame (its token was swallowed or is old) never tags.
+    assert_eq!(xefg_input_token(frame(1, 9), None), None);
+    assert_eq!(xefg_input_token(frame(1, 9), frame(1, 8)), None);
+    assert_eq!(xefg_input_token(frame(2, 9), frame(1, 9)), None);
+    // The next eligible frame tags once and resets history.
+    assert_eq!(xefg_input_token(frame(1, 10), frame(1, 10)), frame(1, 10));
+    let input = InputSignature {
+        render: [960, 540],
+        vectors: [960, 540],
+        resources: [(1024, 576, 40), (1024, 576, 34)],
+        hudless: None,
+    };
+    assert!(resets_history(false, Some((8, input)), 10, input));
+    assert!(!resets_history(false, Some((9, input)), 10, input));
+    // A NaN anywhere in the camera data makes the inputs unusable.
+    let view = [1.0; 16];
+    let mut projection = [0.0; 16];
+    projection[3] = f32::NAN;
+    assert_eq!(xefg_jitter(&view, &projection, [0.0; 2], [1.0; 2]), None);
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_rejects_a_region_outside_either_input_or_the_output() {
+    let region = [960, 540];
+    let output = [1280, 720];
+    let depth = (1024, 576, 40);
+    let motion = (960, 540, 34);
+    assert!(xefg_regions_fit(region, region, output, [depth, motion]));
+    assert!(!xefg_regions_fit(region, region, output, [(959, 576, 40), motion]));
+    assert!(!xefg_regions_fit(region, region, output, [depth, (960, 539, 34)]));
+    assert!(!xefg_regions_fit(region, region, [959, 720], [depth, motion]));
+    assert!(!xefg_regions_fit(region, [959, 540], output, [depth, motion]));
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_checks_raw_jitter_and_scale_before_the_tag() {
+    let matrix = [1.0; 16];
+    assert_eq!(xefg_jitter(&matrix, &matrix, [0.6, -0.7], [1.0; 2]), Some([0.5, -0.5]));
+    for bad in [f32::INFINITY, f32::NAN] {
+        assert_eq!(xefg_jitter(&matrix, &matrix, [bad, 0.0], [1.0; 2]), None);
+        assert_eq!(xefg_jitter(&matrix, &matrix, [0.0; 2], [bad, 1.0]), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn xefg_status_remains_visible_with_count_off() {
+    assert_eq!(proxy_or_off_status(true, 0, || "SDK refused to stop".to_owned()).as_deref(), Some("SDK refused to stop"));
+    assert_eq!(proxy_or_off_status(false, 0, || unreachable!()).as_deref(), Some(""));
+    assert_eq!(proxy_or_off_status(false, 1, || unreachable!()), None);
+}
+
+/// Consume the inputs from the upscaler dispatch that was actually
+/// submitted and tag them for the XeSS proxy on `list`, the present's copy
+/// list. With no valid inputs — or a token that is not this present's — the
+/// proxy presents the base frame.
+pub(crate) fn tag_xefg(
+    presenter: &mut crate::xefg::Presentation,
+    list: &HostList,
+    frame: u64,
+    output: [u32; 2],
+    inputs: Option<Inputs>,
+    hudless: Option<XefgHudless<'_>>,
+    token: Option<crate::reflex::XellFrame>,
+) -> crate::xefg::PresentGate {
+    use crate::xefg::HudlessSource;
+    let Some(inputs) = inputs.filter(|_| asked() > 0) else { return presenter.stop_generating() };
+    let Some(token) = xefg_input_token(presenter.present_token(token), inputs.xell) else {
+        return presenter.stop_generating();
+    };
+    if !inputs.depth_inverted
+        || inputs.vectors_jittered
+        || inputs.vectors_at_output
+        || !xefg_regions_fit(inputs.render, inputs.vectors_size, output, inputs.copies.made_for)
+    {
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        if !REPORTED.swap(true, Relaxed) {
+            tracing::warn!(
+                render = ?inputs.render, motion = ?inputs.vectors_size, ?output,
+                inverted = inputs.depth_inverted, jittered = inputs.vectors_jittered,
+                at_output = inputs.vectors_at_output, "XeSS frame generation: incompatible depth or motion vectors"
+            );
+        }
+        return presenter.stop_generating();
+    }
+    let flatten = |matrix: M4| std::array::from_fn(|i| matrix[i / 4][i % 4] as f32);
+    let camera = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let matrices = if let Some(view) = camera {
+        Some((flatten(view.from_world), flatten(view.to_clip)))
+    } else {
+        // Full-screen motion vectors already carry camera motion. Use the
+        // dispatch's projection if a matching viewport pose isn't available.
+        crate::xefg::dispatch_matrices(inputs.render, inputs.planes, inputs.fov)
+    };
+    let Some((view, projection)) = matrices else { return presenter.stop_generating() };
+    let Some(jitter) = xefg_jitter(&view, &projection, inputs.jitter, inputs.vectors_scale) else {
+        return presenter.stop_generating();
+    };
+
+    let textures = [&inputs.copies.depth, &inputs.copies.vectors];
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: the list is open. Both copies are left in INPUT_REST by the
+    // submitted dispatch, and the SDK returns them to their incoming state.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, INPUT_REST, copy_source))) };
+    let hudless = hudless.filter(|_| crate::hudless::wanted() && crate::xefg::hudless_wanted());
+    let hudless_resource = match &hudless {
+        Some(XefgHudless::Captured(texture)) => {
+            Some((texture.as_ref(), D3D12_RESOURCE_STATE_COPY_DEST, HudlessSource::Captured))
+        }
+        Some(XefgHudless::BeforeSeparatePlanes(back)) => {
+            Some((*back, D3D12_RESOURCE_STATE_RENDER_TARGET, HudlessSource::BeforeSeparatePlanes))
+        }
+        None => None,
+    };
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: HUD capture leaves its texture in COPY_DEST, or the present list
+        // has prepared its back buffer as a render target for the title planes.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, state, copy_source)]);
+        }
+    }
+    let gate = presenter.tag(
+        &list.list,
+        frame,
+        token,
+        crate::xefg::Frame {
+            depth: textures[0],
+            motion: textures[1],
+            hudless: hudless_resource.map(|(texture, _, source)| (texture, output, source)),
+            signature: crate::xefg::InputSignature {
+                render: inputs.render,
+                vectors: inputs.vectors_size,
+                resources: inputs.copies.made_for,
+                hudless: None,
+            },
+            view,
+            projection,
+            jitter,
+            motion_scale: inputs.vectors_scale,
+            reset: inputs.reset,
+        },
+    );
+    if gate == crate::xefg::PresentGate::Presenting {
+        // The host orders this copy list behind the producer that recorded
+        // the inputs, and never reads copies a later dispatch overwrote.
+        crate::host::mark_xefg_consumer(list, inputs.producer);
+    }
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: the SDK records its copy now and returns the resource to COPY_SOURCE.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, copy_source, state)]);
+        }
+    }
+    if let Some(XefgHudless::Captured(texture)) = hudless {
+        // The pool reservation must survive until the tagging list retires.
+        list.hold(Box::new(texture));
+    }
+    // SAFETY: restore both textures for their next use by the upscaler.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, copy_source, INPUT_REST))) };
+    list.hold(Box::new(inputs.copies));
+    gate
 }
 
 /// A list of ours and its allocator, our fence's value behind its last
@@ -3291,6 +3572,11 @@ pub(crate) fn report(frames: f64) {
 /// the card gives.
 pub(crate) fn streamline_requested_count() -> u32 {
     streamline_request().1
+}
+
+/// The raw count asked for, before ANR or another provider changes it.
+pub(crate) fn asked_count() -> u32 {
+    asked()
 }
 
 /// The ANR selection and DLSS-G count from the same generator snapshot.

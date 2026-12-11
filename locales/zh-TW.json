@@ -337,7 +337,7 @@
         "setting.fov_third_vehicle.label": "視野：第三人稱，載具",
         "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。",
         "setting.frame_generation.label": "幀生成",
-        "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS、AMD FSR、MVFG、相容層自帶的生成（任意顯卡，最高 6x）、DittoSR（其 ini 中 frame_gen=1）或 ANR（需單獨安裝，使用相容層自己的節奏）。每種都可與任意超分搭配。",
+        "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS、AMD FSR、MVFG、相容層自帶的生成（任意顯卡，最高 6x）、DittoSR（其 ini 中 frame_gen=1）或 ANR（需單獨安裝，使用相容層自己的節奏）。每種都可與任意超分搭配。XeSS Frame Generation 使用 XeLL 提供 2 倍畫格生成，切換至或離開它需要重新啟動。",
         "setting.frame_generator.label": "幀生成器",
         "setting.frame_rate.about": "遊戲目標每秒幀數：決定請求的幀間隔與遊戲時鐘最小步長。",
         "setting.frame_rate.label": "幀率上限",
@@ -442,6 +442,7 @@
         "setting.start_reason.rt_local_shadows": "遊戲執行時會讀取此值，但要等渲染器資源重新建立後才會依它繪製",
         "setting.start_reason.upload_buffers": "主機 GPU 上傳緩衝區在裝置啟動時選定一次",
         "setting.start_reason.weather_fix": "此掛鉤僅在程式啟動前安裝一次",
+        "setting.start_reason.xefg": "切換 XeSS Frame Generation 需要更換交換鏈",
         "setting.subsurface_scatter_quality.about": "次表面散射品質（皮膚等材質）。",
         "setting.subsurface_scatter_quality.label": "次表面散射",
         "setting.sync_interval.about": "每幀等待螢幕更新的次數；僅在幀率上限為 0 時生效。",
@@ -575,6 +576,10 @@
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待遊戲幀重置。"
+        "status.waits_frame_reset": "等待遊戲幀重置。",
+        "status.xefg_active": "XeSS Frame Generation 已啟用（{0} 倍）。",
+        "status.xefg_fallback": "XeSS Frame Generation 無法使用：{0}。將不使用畫格生成進行呈現。",
+        "status.xefg_starting": "XeSS Frame Generation 交換鏈尚未初始化。",
+        "status.xefg_waiting": "XeSS Frame Generation 正在等待相容的超分輸入。"
     }
 }

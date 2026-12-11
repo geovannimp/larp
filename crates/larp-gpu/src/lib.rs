@@ -61,6 +61,7 @@ pub mod slfg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod xefg;
 mod mvfg;
 pub mod capture;
 pub mod console;
@@ -152,6 +153,12 @@ pub use host::{
     presentation_hwnd, set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
+
+/// Makes one bounded attempt to retire the XeSS frame-generation proxy at
+/// orderly exit. No-op if it was never selected or has already retired.
+pub fn shutdown_xefg() {
+    xefg::shutdown();
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
