@@ -1,6 +1,7 @@
-use super::{Frame, Presentation, dispatch_matrices};
+use super::{Frame, HudlessSource, InputSignature, Presentation, dispatch_matrices};
+use crate::reflex::{FrameEvent, Kind, XellFrame};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, RECT, S_OK};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -94,6 +95,9 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
             for iteration in 0..24 {
                 frame += 1;
                 let began = Instant::now();
+                let token = XellFrame::new(presenter.xell.epoch(), frame as u32);
+                presenter.xell.event(FrameEvent::Sleep(token.id()));
+                token.mark(Kind::SimulationStart, |event| presenter.xell.event(event));
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 let proxy = swap.as_ref().unwrap();
@@ -113,31 +117,32 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 if hudless {
                     list.ResourceBarrier(&[transition(&back, render, copy_source)]);
                 }
-                let id = frame as u32;
-                // The frame clock's markers stand at the tick and the
-                // submit thread's boundaries outside the presenter.
-                presenter.xell.marker(id, 0);
-                presenter.xell.marker(id, 1);
-                presenter.xell.marker(id, 2);
-                assert_eq!(
-                    presenter.name_present(Some(id)),
-                    super::PresentStart::Present
-                );
-                let gate = presenter.before_present(
+                token.mark(Kind::SimulationEnd, |event| presenter.xell.event(event));
+                token.mark(Kind::SubmitStart, |event| presenter.xell.event(event));
+                assert_eq!(presenter.name_present(Some(token)), crate::host::PresentAttempt::Tagged(token));
+                let gate = presenter.tag(
                     &list,
                     frame,
-                    id,
-                    Some(Frame {
+                    token,
+                    Frame {
                         depth: &depth,
                         motion: &motion,
-                        hudless: hudless.then_some((&back, size, "synthetic pre-overlay input")),
-                        render: size,
+                        hudless: hudless.then_some((&back, size, HudlessSource::BeforeSeparatePlanes)),
+                        signature: InputSignature {
+                            render: size,
+                            vectors: size,
+                            resources: [
+                                (u64::from(width), height, DXGI_FORMAT_R32_FLOAT.0),
+                                (u64::from(width), height, DXGI_FORMAT_R16G16_FLOAT.0),
+                            ],
+                            hudless: None,
+                        },
                         view,
                         projection,
                         jitter: [0.0; 2],
                         motion_scale: [1.0 / width as f32, 1.0 / height as f32],
                         reset: iteration == 0,
-                    }),
+                    },
                 );
                 assert_eq!(presenter.ui_composition, hudless);
                 if hudless {
@@ -153,10 +158,9 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 list.Close()?;
                 queue.ExecuteCommandLists(&[Some(command.clone())]);
                 assert_eq!(gate, super::PresentGate::Presenting);
-                presenter.xell.marker(id, 3);
-                presenter.present_starting(Some(id));
-                let result = proxy.Present(0, DXGI_PRESENT(0));
-                generated += presenter.presented(result == S_OK, Some(id));
+                presenter.submitted(Some(token));
+                let result = presenter.present_timed(Some(token), || proxy.Present(0, DXGI_PRESENT(0)));
+                generated += presenter.presented(result);
                 queue.Signal(&fence, frame)?;
                 assert!(
                     super::wait_for_fence(frame, began + Duration::from_secs(15), || fence.GetCompletedValue()),

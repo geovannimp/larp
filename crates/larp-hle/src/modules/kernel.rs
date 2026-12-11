@@ -280,6 +280,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
     crate::playtime::checkpoint();
+    larp_gpu::shutdown_xefg();
     host::exit(code)
 }
 

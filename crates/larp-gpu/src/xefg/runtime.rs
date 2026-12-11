@@ -1,14 +1,17 @@
 //! Loading Intel's XeSS Frame Generation pair, after checking the exact
 //! bytes of both files and refusing anything already loaded.
 //!
-//! The SDK's own guide asks for `libxell.dll` and `libxess_fg.dll` beside
-//! the executable. A signature is not enough here: a modified file still
-//! verifies against a certificate that was never checked, and one swapped
-//! after validation would load something else. So both files are held open
-//! while their size and SHA-256 are checked, and only then loaded by absolute
-//! path with `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+//! The verified files stay open without write or delete sharing through both
+//! loads. Refuse local redirection before loading; request both DLLs by
+//! absolute path with `LOAD_LIBRARY_SEARCH_SYSTEM32`, and check the returned
+//! module paths before looking up exports.
+//!
+//! This does not isolate the Windows loader or the Wine prefix. A post-load
+//! check cannot undo DLL initialization. It catches unexpected mappings but
+//! does not protect against concurrent loader/filesystem changes, arbitrary
+//! in-process code, or a compromised OS or dependency.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetModuleFileNameW, GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -58,7 +61,7 @@ const CHUNK: usize = 1 << 20;
 
 /// The Visual C++ runtime `libxess_fg.dll` imports. The Intel SDK requires
 /// it in the prefix/System32; it is never looked for beside the title.
-const VC_RUNTIME: [&str; 2] = ["vcruntime140.dll", "msvcp140.dll"];
+const VC_RUNTIME: [&str; 3] = ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"];
 
 /// One loaded module, owning a `LoadLibraryExW` reference.
 pub(crate) struct Module(usize);
@@ -71,55 +74,83 @@ impl Module {
 
 impl Drop for Module {
     fn drop(&mut self) {
-        if self.0 == 0 {
-            return;
-        }
         // SAFETY: this owns one LoadLibraryExW reference.
         unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
     }
 }
 
-/// The pinned pair under `dir`, both verified before either loads, then
-/// loaded with XeLL first. `load` is the one OS step, so a test can prove
-/// nothing loads until both files check out.
-pub(crate) fn load_pair(
-    dir: &Path,
-    load: impl FnMut(&Path) -> Result<Module, String>,
-) -> Result<(Module, Module), String> {
-    load_pair_with(dir, &XELL, &FG, load)
+/// The pinned pair beside `exe`, verified together and loaded with XeLL first.
+pub(crate) fn load_pair(exe: &Path) -> Result<(Module, Module), String> {
+    load_pair_with(exe, &XELL, &FG, |path| {
+        if path.file_name() == Some(OsStr::new(XELL.name)) {
+            check_vc_runtime()?;
+        }
+        load_module(path)
+    })
 }
 
-/// [`load_pair`] for the two files it is given; production always passes the
-/// pinned pair, while a test can substitute fixtures that are actually written.
-fn load_pair_with(
-    dir: &Path,
+fn load_pair_with<M>(
+    exe: &Path,
     xell: &RuntimeFile,
     fg: &RuntimeFile,
-    mut load: impl FnMut(&Path) -> Result<Module, String>,
-) -> Result<(Module, Module), String> {
-    if let Some(name) = preloaded([xell, fg]) {
-        return Err(format!(
-            "{name} was already loaded into this process, so it was not the verified file; \
-             remove the other copy and restart"
-        ));
+    mut load: impl FnMut(&Path) -> Result<(M, PathBuf), String>,
+) -> Result<(M, M), String> {
+    let exe = std::path::absolute(exe)
+        .map_err(|error| format!("could not resolve {}: {error}", exe.display()))?;
+    let (Some(exe_dir), Some(exe_name)) = (exe.parent(), exe.file_name()) else {
+        return Err("could not find the LARP executable directory".to_owned());
+    };
+    let dir = exe_dir.join("xess");
+    for name in [OsStr::new(xell.name), OsStr::new(fg.name)] {
+        if let Some(reason) = redirection_blocker(&dir, name).or_else(|| redirection_blocker(exe_dir, name)) {
+            return Err(reason);
+        }
     }
-    let dir = std::path::absolute(dir)
-        .map_err(|error| format!("could not resolve {}: {error}", dir.display()))?;
+    if let Some(reason) = redirection_blocker(exe_dir, exe_name).or_else(|| {
+        if exe_name == "larp.exe" { None } else { redirection_blocker(exe_dir, OsStr::new("larp.exe")) }
+    }) {
+        return Err(reason);
+    }
     let xell_path = dir.join(xell.name);
     let fg_path = dir.join(fg.name);
-    // Both handles stay open until both libraries have loaded: a file
-    // replaced on disk meanwhile cannot be the one this process runs.
     let xell_file = verify_runtime(&xell_path, xell.length, xell.sha256)?;
     let fg_file = verify_runtime(&fg_path, fg.length, fg.sha256)?;
-    let xell_module = load(&xell_path)?;
-    let fg_module = load(&fg_path)?;
+    // Check the loader's initial state close to the loads.
+    for file in [xell, fg] {
+        if !loaded_module(file.name).is_null() {
+            return Err(format!(
+                "{} was already loaded into this process; remove the other copy and restart",
+                file.name
+            ));
+        }
+    }
+    let mut load_verified = |path: &Path| {
+        let (module, mapped_path) = load(path)?;
+        check_module_path(path, &mapped_path)?;
+        Ok::<_, String>(module)
+    };
+    let xell_module = load_verified(&xell_path)?;
+    let fg_module = load_verified(&fg_path)?;
     drop((xell_file, fg_file));
     Ok((xell_module, fg_module))
 }
 
+fn redirection_blocker(dir: &Path, name: &OsStr) -> Option<String> {
+    let mut local = name.to_os_string();
+    local.push(".local");
+    let path = dir.join(local);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!(
+            "could not rule out DLL redirection at {}: {error}; remove any artifact there and restart",
+            path.display()
+        )),
+        Ok(_) => Some(format!("DLL redirection at {}; remove it and restart", path.display())),
+    }
+}
+
 /// Opens `path` read-only and returns it only when its exact length and
-/// SHA-256 are those pinned here. The open handle is what gets loaded, so the
-/// bytes checked are the bytes loaded.
+/// SHA-256 are those pinned here. Keep the handle open while loading by path.
 pub(crate) fn verify_runtime(path: &Path, length: u64, sha256: [u8; 32]) -> Result<File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -158,32 +189,15 @@ fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
 }
 
-/// One of the pair's names already in this process: its code and
-/// configuration were not checked by this path, so no proxy is made.
-fn preloaded(files: [&RuntimeFile; 2]) -> Option<&'static str> {
-    for file in files {
-        let name = wide(file.name);
-        // SAFETY: a NUL-terminated module name; the returned handle is not ours.
-        let module: HMODULE = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if !module.is_null() {
-            return Some(file.name);
-        }
-    }
-    None
+fn loaded_module(name: &str) -> HMODULE {
+    // SAFETY: a NUL-terminated module name; the returned handle is not owned.
+    unsafe { GetModuleHandleW(wide(name).as_ptr()) }
 }
 
-/// Loads one verified file by absolute path. Only the system folder is
-/// searched for its imports (the VC++ runtime); the title's folder, the
-/// working directory, Wine overrides and the global path are never used.
-pub(crate) fn load_module(path: &Path) -> Result<Module, String> {
+/// Loads one verified file by absolute path, searching only System32 for
+/// dependencies that are not already in the process.
+fn load_module(path: &Path) -> Result<(Module, PathBuf), String> {
     use std::os::windows::ffi::OsStrExt;
-    if let Some(missing) = missing_vc_runtime() {
-        return Err(format!(
-            "{} needs the Microsoft Visual C++ 2015-2022 x64 runtime; {missing} is not in the \
-             system folder — install it and restart",
-            path.display()
-        ));
-    }
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: an absolute, NUL-terminated path and a documented flag set.
     let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
@@ -194,20 +208,69 @@ pub(crate) fn load_module(path: &Path) -> Result<Module, String> {
             std::io::Error::last_os_error()
         ));
     }
-    Ok(Module(module as usize))
+    let owned = Module(module as usize);
+    let mapped_path = module_path(module)?;
+    Ok((owned, mapped_path))
 }
 
-fn missing_vc_runtime() -> Option<&'static str> {
+fn module_path(module: HMODULE) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: a live module and a writable buffer of the length given.
+        let length = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 {
+            return Err(format!("could not identify a loaded DLL: {}; restart after checking the runtime", std::io::Error::last_os_error()));
+        }
+        if length < buffer.len() {
+            return Ok(OsString::from_wide(&buffer[..length]).into());
+        }
+        buffer.resize(buffer.len() * 2, 0);
+    }
+}
+
+fn check_module_path(expected: &Path, mapped: &Path) -> Result<(), String> {
+    if mapped == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "the loader mapped {} instead of {}; remove the other copy and restart",
+        mapped.display(), expected.display()
+    ))
+}
+
+fn check_vc_runtime() -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0u16; 260];
     loop {
         // SAFETY: a writable buffer of the length given.
         let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
         if length == 0 {
-            return Some(VC_RUNTIME[0]);
+            return Err(format!("could not find the system folder: {}", std::io::Error::last_os_error()));
         }
         if length < buffer.len() {
-            let dir = PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
-            return VC_RUNTIME.into_iter().find(|name| !dir.join(name).is_file());
+            let dir = PathBuf::from(OsString::from_wide(&buffer[..length]));
+            for name in VC_RUNTIME {
+                let expected = dir.join(name);
+                if !expected.is_file() {
+                    return Err(format!(
+                        "{} is missing; install the Microsoft Visual C++ 2015-2022 x64 runtime and restart",
+                        expected.display()
+                    ));
+                }
+                let module = loaded_module(name);
+                if !module.is_null() {
+                    // System32-only search does not stop reuse of a dependency
+                    // already loaded elsewhere. Do not accept those copies.
+                    let mapped = module_path(module)?;
+                    if mapped != expected && !std::fs::canonicalize(&mapped).ok().zip(std::fs::canonicalize(&expected).ok())
+                        .is_some_and(|(mapped, expected)| mapped == expected)
+                    {
+                        check_module_path(&expected, &mapped)?;
+                    }
+                }
+            }
+            return Ok(());
         }
         buffer.resize(length + 1, 0);
     }
@@ -320,7 +383,10 @@ mod tests {
 
     #[test]
     fn xefg_refuses_modified_or_incomplete_runtime() {
-        let dir = scratch("verify");
+        let root = scratch("verify");
+        let exe = root.join("larp.exe");
+        let dir = root.join("xess");
+        fs::create_dir(&dir).unwrap();
         let xell = fixture(&XELL);
         let fg = fixture(&FG);
         let missing = dir.join(XELL.name);
@@ -351,9 +417,9 @@ mod tests {
         fs::write(dir.join(XELL.name), FIXTURE).unwrap();
         fs::write(dir.join(FG.name), &bytes).unwrap();
         let loads = Cell::new(0);
-        let result = load_pair_with(&dir, &xell, &fg, |_| {
+        let result = load_pair_with(&exe, &xell, &fg, |path| {
             loads.set(loads.get() + 1);
-            Ok(Module(0))
+            Ok(((), path.to_path_buf()))
         });
         let error = match result {
             Ok(_) => panic!("a mutated second runtime file must not load"),
@@ -365,13 +431,65 @@ mod tests {
         // A verified fixture pair loads XeLL before the frame generation library.
         fs::write(dir.join(FG.name), FIXTURE).unwrap();
         let order = RefCell::new(Vec::new());
-        let (xell_module, fg_module) = load_pair_with(&dir, &xell, &fg, |path| {
+        load_pair_with(&exe, &xell, &fg, |path| {
             order.borrow_mut().push(path.file_name().unwrap().to_string_lossy().into_owned());
-            Ok(Module(0))
+            Ok(((), path.to_path_buf()))
         })
         .unwrap();
         assert_eq!(*order.borrow(), [XELL.name, FG.name]);
-        drop((xell_module, fg_module));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xefg_redirection_artifacts_block_both_loads() {
+        let root = scratch("redirection");
+        let exe = root.join("larp.exe");
+        let dir = root.join("xess");
+        fs::create_dir(&dir).unwrap();
+        let xell = fixture(&XELL);
+        let fg = fixture(&FG);
+        fs::write(dir.join(xell.name), FIXTURE).unwrap();
+        fs::write(dir.join(fg.name), FIXTURE).unwrap();
+        for (parent, artifact) in [
+            (&dir, "libxess_fg.dll.local"),
+            (&root, "libxell.dll.local"),
+            (&root, "larp.exe.local"),
+        ] {
+            fs::create_dir(parent.join(artifact)).unwrap();
+            let result: Result<((), ()), _> = load_pair_with(&exe, &xell, &fg, |path| {
+                panic!("{} must not be loaded with {artifact} present", path.display())
+            });
+            let error = result.err().expect("redirection must be refused");
+            assert!(error.contains(artifact) && error.contains("restart"), "{error}");
+            fs::remove_dir(parent.join(artifact)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn xefg_refuses_a_loaded_module_from_a_different_path() {
+        let root = scratch("mapped");
+        let exe = root.join("larp.exe");
+        let dir = root.join("xess");
+        fs::create_dir(&dir).unwrap();
+        let xell = fixture(&XELL);
+        let fg = fixture(&FG);
+        fs::write(dir.join(xell.name), FIXTURE).unwrap();
+        fs::write(dir.join(fg.name), FIXTURE).unwrap();
+        struct Mapping<'a>(&'a Cell<u32>);
+        impl Drop for Mapping<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let unmapped = Cell::new(0);
+        let result = load_pair_with(&exe, &xell, &fg, |path| {
+            assert_eq!(path, dir.join(xell.name), "a mismatch must stop before FG loads");
+            Ok((Mapping(&unmapped), root.join(xell.name)))
+        });
+        let error = result.err().expect("the loaded path did not match");
+        assert!(error.contains(&root.join(xell.name).display().to_string()), "{error}");
+        assert_eq!(unmapped.get(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

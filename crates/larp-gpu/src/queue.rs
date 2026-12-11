@@ -1210,7 +1210,7 @@ extern "system" fn present(
     // The frame's XeLL token, taken once after the held work and before any
     // check below, even when this present shows no picture: the next
     // eligible frame resets history instead of reusing it.
-    let xell = crate::reflex::xefg_submitting();
+    let xell = crate::reflex::take_xefg_present();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1282,10 +1282,15 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame, xell);
         crate::reflex::present_end(reflex);
+        if shown.is_none() {
+            crate::reflex::present_skipped();
+        }
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
+    } else {
+        crate::reflex::present_skipped();
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]

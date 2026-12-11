@@ -461,6 +461,22 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     });
 }
 
+/// The layer list was closed or reset without being submitted.
+pub(crate) fn layer_discard(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    let layer = LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        let index = layers.iter().rposition(|entry| entry.list == at)?;
+        Some(layers.remove(index))
+    });
+    if let Some(layer) = layer {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(layer);
+    }
+}
+
 /// What a mark of the layer's own work under `name` is told from the one
 /// before it by ([`OnList::key`]).
 fn key(name: &'static str) -> u64 {

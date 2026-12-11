@@ -154,9 +154,8 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 
-/// Retires the XeSS frame-generation proxy at an orderly exit, before the
-/// host and its device are dropped (no-op when it was never selected or
-/// already retired). Wired by the binary after the title has been joined.
+/// Makes one bounded attempt to retire the XeSS frame-generation proxy at
+/// orderly exit. No-op if it was never selected or has already retired.
 pub fn shutdown_xefg() {
     xefg::shutdown();
 }
