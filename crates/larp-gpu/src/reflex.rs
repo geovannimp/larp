@@ -112,9 +112,9 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-enum Kind {
+pub(crate) enum Kind {
     SimulationStart = 0,
     SimulationEnd = 1,
     SubmitStart = 2,
@@ -317,9 +317,10 @@ fn number() -> u64 {
 static TICK: AtomicU64 = AtomicU64::new(0);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
-/// The frame the update thread has built and the render thread has not
-/// begun, 0 for none.
-static BUILT: AtomicU64 = AtomicU64::new(0);
+// Keep the non-XeSS path's atomic handoff. XeLL publishes the complete
+// frame so a later tick cannot change the built frame's eligibility.
+static REFLEX_BUILT: AtomicU64 = AtomicU64::new(0);
+static BUILT: Mutex<Option<Frame>> = Mutex::new(None);
 
 /// A frame's number, whether a tick gave it, and whether XeLL may time it:
 /// the tick's sleep and its submit-start marker both succeeded.
@@ -331,6 +332,34 @@ struct Frame {
     /// The epoch of the session whose `xellSleep` timed this tick, 0 for
     /// none. A token from a replaced session never matches.
     xell_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameEvent {
+    Sleep(u32),
+    Marker(u32, Kind),
+}
+
+impl Frame {
+    fn tick(number: u64) -> Self {
+        Self { number, ticked: true, ..Self::default() }
+    }
+
+    fn begin_xell(number: u64, epoch: u64, mut effect: impl FnMut(FrameEvent) -> bool) -> Self {
+        let mut frame = Self::tick(number);
+        let id = number as u32;
+        if id != 0 && effect(FrameEvent::Sleep(id)) && effect(FrameEvent::Marker(id, Kind::SimulationStart)) {
+            frame.xell = true;
+            frame.xell_epoch = epoch;
+        }
+        frame
+    }
+
+    fn end_xell(self, epoch: u64, effect: impl FnOnce(FrameEvent) -> bool) {
+        if let Some(token) = xell_token(self, Some(epoch)) {
+            token.mark(Kind::SimulationEnd, effect);
+        }
+    }
 }
 
 /// A XeLL frame token: the session that gave it and the frame's id. A token
@@ -352,6 +381,34 @@ impl XellFrame {
     pub(crate) fn id(self) -> u32 {
         self.id
     }
+
+    pub(crate) fn epoch(self) -> u64 {
+        self.epoch
+    }
+
+    pub(crate) fn mark(self, kind: Kind, effect: impl FnOnce(FrameEvent) -> bool) -> bool {
+        effect(FrameEvent::Marker(self.id, kind))
+    }
+
+    pub(crate) fn submit_end(self, effect: impl FnOnce(FrameEvent) -> bool) {
+        self.mark(Kind::SubmitEnd, effect);
+    }
+}
+
+/// Bracket only an actual proxy Present, and only when the SDK took its id.
+pub(crate) fn around_xell_present<T>(
+    token: Option<XellFrame>,
+    mut effect: impl FnMut(FrameEvent),
+    present: impl FnOnce() -> T,
+) -> T {
+    if let Some(token) = token {
+        effect(FrameEvent::Marker(token.id(), Kind::PresentStart));
+    }
+    let result = present();
+    if let Some(token) = token {
+        effect(FrameEvent::Marker(token.id(), Kind::PresentEnd));
+    }
+    result
 }
 
 /// The XeSS session's XeLL context, while one is published: a snapshot the
@@ -361,11 +418,10 @@ static XELL: Mutex<Option<Arc<XellSession>>> = Mutex::new(None);
 /// Bumped whenever a XeLL session is created (a replaced proxy's tokens are
 /// stale from then on).
 static XELL_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// The tick whose `xellSleep` succeeded and whose frame the render thread
-/// may carry to this present, 0 for none; and the epoch of the session
-/// that slept it.
-static XELL_TICK: AtomicU64 = AtomicU64::new(0);
-static XELL_EPOCH_TICK: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    // Only the update thread begins, builds and ends ticks.
+    static XELL_TICK: std::cell::Cell<Frame> = std::cell::Cell::default();
+}
 
 /// The epoch a new XeLL session takes: never one an earlier session had.
 pub(crate) fn next_xell_epoch() -> u64 {
@@ -404,8 +460,32 @@ pub(crate) fn xefg_submitting() -> Option<XellFrame> {
         let submitting = submitting();
         submitting.current?
     };
-    let session = xell_session()?;
-    xell_token(frame, Some(session.epoch()))
+    xell_token(frame, xell_epoch())
+}
+
+fn xell_epoch() -> Option<u64> {
+    XELL.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|session| session.epoch())
+}
+
+/// Consume the submit token before the first check that might skip a present.
+pub(crate) fn take_xefg_present() -> Option<XellFrame> {
+    if !xell_timing() {
+        return None;
+    }
+    let epoch = xell_epoch();
+    submitting().take_xell(epoch)
+}
+
+fn discard_present(state: &Mutex<Submitting>, discard_inputs: impl FnOnce()) {
+    state.lock().unwrap_or_else(PoisonError::into_inner).current = None;
+    // Don't nest locks: publishing inputs reads the current submit token.
+    discard_inputs();
+}
+
+pub(crate) fn present_skipped() {
+    if xell_timing() {
+        discard_present(submit_state(), crate::dlssfg::discard_xefg_inputs);
+    }
 }
 
 /// The token a frame gives, only while the session that slept it is still
@@ -430,14 +510,39 @@ struct Submitting {
     current: Option<Frame>,
 }
 
+impl Submitting {
+    fn post(&mut self, frame: Frame) {
+        self.posted.push_back(frame);
+        if self.posted.len() > POSTED {
+            self.posted.pop_front();
+            NOT_RUN.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn begin_xell(&mut self, epoch: Option<u64>, effect: impl FnOnce(FrameEvent) -> bool) {
+        self.current = self.posted.pop_front().map(|mut frame| {
+            frame.xell = xell_token(frame, epoch).is_some_and(|token| token.mark(Kind::SubmitStart, effect));
+            frame
+        });
+    }
+
+    fn take_xell(&mut self, epoch: Option<u64>) -> Option<XellFrame> {
+        xell_token(self.current.take()?, epoch)
+    }
+}
+
 /// The render thread ends a frame only when the submit thread has made the
 /// present before last (one present is in flight), so more posted frames
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
 
+fn submit_state() -> &'static Mutex<Submitting> {
+    static SUBMITTING: Mutex<Submitting> = Mutex::new(Submitting { posted: VecDeque::new(), current: None });
+    &SUBMITTING
+}
+
 fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
-    static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
-    SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+    submit_state().lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Since the last line: sleeps, their microseconds and the longest; presents
@@ -495,29 +600,26 @@ pub fn tick_begin() {
     if xell_timing() {
         // XeLL owns the frame clock: one sleep here, before the tick reads
         // its input, and no NVAPI or Streamline call at all.
-        let frame = number();
-        XELL_TICK.store(0, Relaxed);
-        XELL_EPOCH_TICK.store(0, Relaxed);
-        if let Some(session) = xell_session() {
-            let id = frame as u32;
-            let _zone = larp_tracy::zone!("XeLL: the sleep before the game tick");
-            let before = Instant::now();
-            let refused = id != 0 && !session.sleep(id);
-            if refused {
-                REFUSED.fetch_add(1, Relaxed);
-            }
-            slept(before.elapsed().as_micros() as u64);
-            if id != 0 && !refused {
-                // The frame remembers the session that slept it; a later
-                // replacement cannot tag this frame onto itself.
-                XELL_EPOCH_TICK.store(session.epoch(), Relaxed);
-                XELL_TICK.store(frame, Relaxed);
-            }
-            if id != 0 {
-                session.marker(id, Kind::SimulationStart as u32);
-            }
-        }
-        TICK.store(frame, Relaxed);
+        let number = number();
+        let frame = if let Some(session) = xell_session() {
+            Frame::begin_xell(number, session.epoch(), |event| {
+                if let FrameEvent::Sleep(_) = event {
+                    let _zone = larp_tracy::zone!("XeLL: the sleep before the game tick");
+                    let before = Instant::now();
+                    let ok = session.event(event);
+                    slept(before.elapsed().as_micros() as u64);
+                    if !ok {
+                        REFUSED.fetch_add(1, Relaxed);
+                    }
+                    ok
+                } else {
+                    session.event(event)
+                }
+            })
+        } else {
+            Frame::tick(number)
+        };
+        XELL_TICK.set(frame);
         return;
     }
     let Some(api) = api() else { return };
@@ -549,14 +651,15 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
-    let frame = TICK.swap(0, Relaxed);
-    if frame == 0 {
+    if xell_timing() {
+        let frame = XELL_TICK.take();
+        if frame.xell && let Some(session) = xell_session() {
+            frame.end_xell(session.epoch(), |event| session.event(event));
+        }
         return;
     }
-    if xell_timing() {
-        if let Some(session) = xell_session() {
-            session.marker(frame as u32, Kind::SimulationEnd as u32);
-        }
+    let frame = TICK.swap(0, Relaxed);
+    if frame == 0 {
         return;
     }
     if let Some(api) = api() {
@@ -568,10 +671,27 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    if xell_timing() {
+        let tick = XELL_TICK.get();
+        if tick.number != 0 && FLIPPED.swap(tick.number, Relaxed) != tick.number
+            && publish_built(&BUILT, tick)
+        {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && REFLEX_BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
+}
+
+fn publish_built(built: &Mutex<Option<Frame>>, tick: Frame) -> bool {
+    built.lock().unwrap_or_else(PoisonError::into_inner).replace(tick).is_some()
+}
+
+fn take_built(built: &Mutex<Option<Frame>>) -> Option<Frame> {
+    built.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// The render thread posts a frame's token item, with the token the frame's
@@ -579,38 +699,20 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
-    let built = BUILT.swap(0, Relaxed);
-    if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
-        return;
-    }
     let xell = xell_timing();
-    if !xell && !ACTIVE.load(Relaxed) {
+    let built = if xell {
+        take_built(&BUILT)
+    } else {
+        let built = REFLEX_BUILT.swap(0, Relaxed);
+        (built != 0).then(|| Frame::tick(built))
+    };
+    if token != 0 {
+        NOT_BEGUN.fetch_add(u64::from(built.is_some()), Relaxed);
         return;
     }
-    let frame = if built != 0 {
-        // A tick gave this frame; XeLL may time it only if that tick's
-        // sleep succeeded, with the epoch of the session that slept it.
-        let slept = xell && built == XELL_TICK.load(Relaxed);
-        Frame {
-            number: built,
-            ticked: true,
-            xell: slept,
-            xell_epoch: if slept { XELL_EPOCH_TICK.load(Relaxed) } else { 0 },
-        }
-    } else {
-        Frame {
-            number: number(),
-            ticked: false,
-            xell: false,
-            xell_epoch: 0,
-        }
-    };
-    let mut submitting = submitting();
-    submitting.posted.push_back(frame);
-    while submitting.posted.len() > POSTED {
-        submitting.posted.pop_front();
-        NOT_RUN.fetch_add(1, Relaxed);
+    if xell || ACTIVE.load(Relaxed) {
+        let frame = built.unwrap_or_else(|| Frame { number: number(), ..Frame::default() });
+        submitting().post(frame);
     }
 }
 
@@ -618,20 +720,15 @@ pub fn frame_posted(token: u64) {
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     if xell_timing() {
-        // The submit-start marker is the frame's last eligibility condition.
         let session = xell_session();
-        let mut submitting = submitting();
-        let mut frame = submitting.posted.pop_front().unwrap_or_default();
-        if frame.number == 0 {
-            frame.number = number();
-        }
-        frame.xell &= session
-            .as_ref()
-            .is_some_and(|session| session.marker(frame.number as u32, Kind::SubmitStart as u32));
-        if !frame.xell {
-            REFUSED.fetch_add(1, Relaxed);
-        }
-        submitting.current = Some(frame);
+        let epoch = session.as_ref().map(|session| session.epoch());
+        submitting().begin_xell(epoch, |event| {
+            let ok = session.as_ref().is_some_and(|session| session.event(event));
+            if !ok {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            ok
+        });
         return;
     }
     let Some(api) = api() else { return };
@@ -645,20 +742,11 @@ pub(crate) fn submit_begin() {
 }
 
 /// The title presents: the frame its submission ends with, for
-/// [`present_end`]; 0 without the mode. The present's own markers bracket
-/// the actual proxy Present (`crate::xefg::Presentation::present_starting`).
+/// [`present_end`]; 0 without the mode. XeLL uses the token taken earlier by
+/// [`take_xefg_present`] and marks the real proxy Present inside the host.
 pub(crate) fn present_begin() -> u64 {
     if xell_timing() {
-        let Some(frame) = submitting().current.take() else { return 0 };
-        if frame.number == 0 {
-            return 0;
-        }
-        if let Some(session) = xell_session() {
-            session.marker(frame.number as u32, Kind::SubmitEnd as u32);
-        }
-        if frame.ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-        PRESENTING.store(frame.number, Relaxed);
-        return frame.number;
+        return 0;
     }
     let Some(api) = api() else { return 0 };
     let frame = submitting().current.take().unwrap_or_else(|| Frame { number: number(), ..Frame::default() });
@@ -766,31 +854,81 @@ mod tests {
 
     #[test]
     fn xell_frame_ids_flow_from_one_sleep_to_the_present() {
-        // A tick with a successful XeLL sleep starts frame 7: one sleep
-        // call, then every marker and the present id carry 7.
-        let mut sleeps = 0;
-        let mut events: Vec<(u32, u32)> = Vec::new();
-        let frame = Frame {
-            number: 7,
-            ticked: true,
-            xell: true,
-            xell_epoch: 11,
-        };
-        sleeps += 1; // tick_begin's xellSleep(7)
-        events.push((7, Kind::SimulationStart as u32));
-        events.push((7, Kind::SimulationEnd as u32));
-        events.push((7, Kind::SubmitStart as u32));
-        let token = xell_token(frame, Some(11)).expect("eligible");
-        events.push((7, Kind::SubmitEnd as u32));
-        events.push((token.id(), Kind::PresentStart as u32));
-        events.push((token.id(), Kind::PresentEnd as u32));
-        assert_eq!(sleeps, 1);
-        assert_eq!(token, XellFrame { epoch: 11, id: 7 });
-        assert!(events.iter().all(|(id, _)| *id == 7));
-        assert_eq!(
-            events.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 4, 5]
-        );
+        use super::{FrameEvent, Submitting};
+        use std::cell::RefCell;
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Timing(FrameEvent),
+            Present(u32),
+        }
+        let events = RefCell::new(Vec::new());
+        let mut effect = |event| { events.borrow_mut().push(Event::Timing(event)); true };
+        let tick = Frame::begin_xell(7, 11, &mut effect);
+        let built = std::sync::Mutex::new(None);
+        super::publish_built(&built, tick);
+        tick.end_xell(11, &mut effect);
+        // The next update tick is running by the time the render thread
+        // posts the previous tick's frame.
+        let _next_tick = Frame::begin_xell(8, 11, &mut effect);
+        let mut submitting = Submitting::default();
+        submitting.post(super::take_built(&built).unwrap());
+        submitting.begin_xell(Some(11), &mut effect);
+        let token = submitting.take_xell(Some(11)).expect("posted tick is still eligible");
+        assert_eq!(token, XellFrame::new(11, 7));
+        token.submit_end(&mut effect);
+        super::around_xell_present(Some(token), |event| { effect(event); }, || {
+            events.borrow_mut().push(Event::Present(token.id()));
+        });
+        use FrameEvent::{Marker, Sleep};
+        use Kind::*;
+        use Event::{Present, Timing};
+        assert_eq!(events.into_inner(), [
+            Timing(Sleep(7)), Timing(Marker(7, SimulationStart)), Timing(Marker(7, SimulationEnd)),
+            Timing(Sleep(8)), Timing(Marker(8, SimulationStart)), Timing(Marker(7, SubmitStart)),
+            Timing(Marker(7, SubmitEnd)), Timing(Marker(7, PresentStart)), Present(7), Timing(Marker(7, PresentEnd)),
+        ]);
+    }
+
+    #[test]
+    fn xell_only_starts_submission_for_an_eligible_tick() {
+        use super::Submitting;
+        let eligible = Frame { number: 7, ticked: true, xell: true, xell_epoch: 11 };
+        for (frame, live) in [
+            (Frame { ticked: false, ..eligible }, Some(11)),
+            (Frame { xell: false, ..eligible }, Some(11)),
+            (eligible, Some(12)),
+            (eligible, None),
+        ] {
+            let mut submitting = Submitting::default();
+            submitting.post(frame);
+            submitting.begin_xell(live, |_| panic!("ineligible frames cannot call SubmitStart"));
+            assert_eq!(submitting.take_xell(live), None);
+        }
+        let mut submitting = Submitting::default();
+        submitting.post(eligible);
+        submitting.begin_xell(Some(11), |_| false);
+        assert_eq!(submitting.take_xell(Some(11)), None);
+    }
+
+    #[test]
+    fn xell_skip_cannot_tag_on_a_repeated_present() {
+        use super::{Submitting, discard_present};
+        let state = std::sync::Mutex::new(Submitting::default());
+        let frame = Frame::begin_xell(7, 11, |_| true);
+        let mut published = Some(XellFrame::new(11, 7));
+        {
+            let mut submitting = state.lock().unwrap();
+            submitting.post(frame);
+            submitting.begin_xell(Some(11), |_| true);
+            assert_eq!(submitting.take_xell(Some(11)), published);
+            assert_eq!(submitting.take_xell(Some(11)), None);
+            // Clear any current submit record as well as the published GPU inputs.
+            submitting.post(frame);
+            submitting.begin_xell(Some(11), |_| true);
+        }
+        discard_present(&state, || { published.take(); });
+        assert_eq!(state.into_inner().unwrap().take_xell(Some(11)), None);
+        assert_eq!(published, None);
     }
 
     #[test]

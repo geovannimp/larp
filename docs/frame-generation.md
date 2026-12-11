@@ -116,6 +116,8 @@ The pinned files are, from the official zip:
 
 The SDK zip itself is SHA-256 `88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990`. larp checks both files' exact size and SHA-256 before either module is loaded, holds both open until both have loaded, and loads `libxell.dll` first. A missing, truncated or modified file, or a copy of either DLL that something else already loaded into the process, makes XeSS unavailable for that run: larp presents natively, says why, and never substitutes another generator. Restart after correcting the files.
 
+If F10 reports a `.local` DLL redirection file or folder, remove the named item and restart.
+
 ### In the game
 
 1. Pick an upscaler (FSR on AMD, DLSS on NVIDIA) and its quality mode.

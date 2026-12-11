@@ -591,6 +591,7 @@ pub(super) fn restart() -> bool {
             println!("settings       menu: restarting");
             crate::playtime::checkpoint();
             crate::modules::gameinput::shutdown();
+            larp_gpu::shutdown_xefg();
             std::process::exit(0);
         }
         Err(e) => {
