@@ -460,14 +460,32 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
 }
 
 /// Inflates a zlib stream that must fill `expected` bytes exactly, rejecting
-/// truncated, corrupt, under-filled, or oversized streams. The declared size
-/// is allocated up front (bounded by `MAX_UNPACKED`), as libdeflate decodes
-/// whole.
+/// truncated, corrupt, under-filled, or oversized streams. libdeflate decodes
+/// whole, into a buffer as long as the stream, so the declared size is not
+/// trusted up front: start from a small buffer and grow eightfold only while
+/// decompression fills it, so a corrupt size claim is refused after the first
+/// buffer instead of costing the allocation it claims.
 fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; expected];
     let mut decompressor = libdeflater::Decompressor::new();
-    let written = decompressor.zlib_decompress(source, &mut out).ok()?;
-    (written == expected).then_some(out)
+    let mut len = first_try(source.len(), expected);
+    loop {
+        let mut out = vec![0u8; len];
+        match decompressor.zlib_decompress(source, &mut out) {
+            Ok(written) => return (written == expected).then_some(out),
+            Err(libdeflater::DecompressionError::InsufficientSpace) if len < expected => {
+                len = len.saturating_mul(8).min(expected);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The first output buffer for a stream: the compressed size times eight
+/// (containers compress well past 8:1, so most streams decode in one pass),
+/// at least 64 KiB, and never over the stated size. `sgd5.rs` keeps the same
+/// rule for its records.
+fn first_try(packed: usize, expected: usize) -> usize {
+    packed.saturating_mul(8).max(64 << 10).min(expected)
 }
 
 fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
@@ -687,7 +705,7 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::inflate_zlib_exact;
+    use super::{MAX_UNPACKED, first_try, inflate_zlib_exact};
 
     /// A 4096-byte pattern (`i * 31 % 251`) compressed by zlib itself, not by
     /// this crate's decoder: the streams shader archives carry come from the
@@ -737,5 +755,33 @@ mod tests {
         assert_eq!(inflate_zlib_exact(STREAM, DECODED - 1), None);
         assert_eq!(inflate_zlib_exact(STREAM, DECODED + 1), None);
         assert_eq!(inflate_zlib_exact(b"not a zlib stream", 4), None);
+    }
+
+    /// Past the first buffer (the compressed size times eight, at least
+    /// 64 KiB), the output grows to the size the blob declares.
+    #[test]
+    fn a_stream_larger_than_the_first_buffer_grows_to_its_size() {
+        let data: Vec<u8> = (0..200usize << 10).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut packed = vec![0u8; compressor.zlib_compress_bound(data.len())];
+        let n = compressor.zlib_compress(&data, &mut packed).expect("compress");
+        packed.truncate(n);
+        assert!(
+            packed.len() * 8 < data.len(),
+            "{} packed bytes for {} unpacked",
+            packed.len(),
+            data.len()
+        );
+        assert_eq!(inflate_zlib_exact(&packed, data.len()).as_deref(), Some(data.as_slice()));
+    }
+
+    /// A blob claiming the largest size the parser allows over 64 bytes of
+    /// garbage is refused after the first buffer, not after allocating the
+    /// 16 MiB it claims.
+    #[test]
+    fn a_malformed_maximum_size_claim_is_refused_before_its_size_is_allocated() {
+        let garbage = [0xde; 64];
+        assert_eq!(first_try(garbage.len(), MAX_UNPACKED as usize), 64 << 10);
+        assert_eq!(inflate_zlib_exact(&garbage, MAX_UNPACKED as usize), None);
     }
 }
