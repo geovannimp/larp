@@ -11425,10 +11425,16 @@ impl Host {
             if let Some(wait) = ordering.wait {
                 self.order(crate::queues::GRAPHICS, wait, crate::queues::WHY_SHARED);
             }
-            Some(consumer)
+            Some(ordering.next)
         } else {
             None
         };
+        // A producer sent here overwrites the reused copies only after the
+        // previous frame's graphics consumption has run.
+        let producer = xefg_producer_for(&[list]);
+        if let Some(wait) = producer.and_then(|_| xefg_producer_wait(xefg_tracker(), crate::queues::GRAPHICS)) {
+            self.order(crate::queues::GRAPHICS, wait, crate::queues::WHY_SHARED);
+        }
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -11450,9 +11456,16 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
-        if let Some(recording) = consumer {
+        if let Some(recording) = producer {
+            xefg_inputs_sent(XefgInputOrder {
+                recording,
+                queue: crate::queues::GRAPHICS,
+                fence,
+            });
+        }
+        if let Some(next) = consumer {
             // Future compute writes go behind this consumption.
-            xefg_inputs_sent(recording, crate::queues::GRAPHICS, fence);
+            xefg_consumed(next, fence);
         }
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
@@ -11569,12 +11582,18 @@ impl Host {
             if let Some(wait) = ordering.wait {
                 self.order(queue, wait, crate::queues::WHY_SHARED);
             }
-            Some(consumer)
+            Some(ordering.next)
         } else {
             None
         };
         // The producer list's own tracker update waits for its real fence.
         let producer = xefg_producer_for(runs);
+        // A producer overwrites the reused input copies only after the
+        // previous frame's graphics consumption has run on another queue;
+        // the same queue keeps submission order.
+        if let Some(wait) = producer.and_then(|_| xefg_producer_wait(xefg_tracker(), queue)) {
+            self.order(queue, wait, crate::queues::WHY_SHARED);
+        }
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -12081,10 +12100,14 @@ impl Host {
             // The producer can be consumed by future present copies; the
             // consumer, once signalled, by future compute writes.
             if let Some(recording) = producer {
-                xefg_inputs_sent(recording, queue, fence);
+                xefg_inputs_sent(XefgInputOrder {
+                    recording,
+                    queue,
+                    fence,
+                });
             }
-            if let Some(recording) = consumer {
-                xefg_inputs_sent(recording, queue, fence);
+            if let Some(next) = consumer {
+                xefg_consumed(next, fence);
             }
             working(was_working);
             return SubmitOutcome::Late(submitted, sent);
@@ -12216,10 +12239,14 @@ impl Host {
         }
         let _ = &firsts;
         if let Some(recording) = producer {
-            xefg_inputs_sent(recording, crate::queues::GRAPHICS, signalled);
+            xefg_inputs_sent(XefgInputOrder {
+                recording,
+                queue: crate::queues::GRAPHICS,
+                fence: signalled,
+            });
         }
-        if let Some(recording) = consumer {
-            xefg_inputs_sent(recording, crate::queues::GRAPHICS, signalled);
+        if let Some(next) = consumer {
+            xefg_consumed(next, signalled);
         }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
@@ -15636,6 +15663,13 @@ fn xefg_ordering(
     }
 }
 
+/// Before a matched producer overwrites the reused input copies, wait for
+/// the graphics consumption of the previous frame when it is on another
+/// queue. Same queue: FIFO. An empty tracker waits for nothing.
+fn xefg_producer_wait(tracker: XefgInputOrder, queue: usize) -> Option<u64> {
+    (tracker.recording != 0 && tracker.queue != queue).then_some(tracker.fence)
+}
+
 /// The list that recorded this frame's XeSS inputs, until it is submitted.
 static XEFG_PRODUCER: Mutex<Option<u64>> = Mutex::new(None);
 /// The present copy list that must be ordered behind a producer:
@@ -15686,12 +15720,13 @@ fn xefg_tracker() -> XefgInputOrder {
     *XEFG_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn xefg_inputs_sent(recording: u64, queue: usize, fence: u64) {
-    *XEFG_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = XefgInputOrder {
-        recording,
-        queue,
-        fence,
-    };
+fn xefg_inputs_sent(order: XefgInputOrder) {
+    *XEFG_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = order;
+}
+
+/// The consumption entry `next` with the signal its list actually got.
+fn xefg_consumed(next: XefgInputOrder, fence: u64) {
+    xefg_inputs_sent(XefgInputOrder { fence, ..next });
 }
 
 /// A rejected consumer list's submission result: explicit, never `None`,
@@ -15720,16 +15755,32 @@ impl PresentAttempt {
     }
 }
 
-/// Whether the proxy Present may be made after the SDK was asked to name the
-/// frame. A refused present id skips the DXGI Present outright.
+/// The proxy Present decision at the call site: the tagging gate plus whether
+/// the SDK named the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyPresent {
-    Make,
+enum PresentPlan {
+    /// Named and tagged: Present through the proxy.
+    Proxy,
+    /// Not named but the proxy may be stopped: record once without tags and
+    /// present the base frame.
+    Base,
+    /// Terminal refusal: skip this Present and retire before a native chain.
     Skip,
 }
 
-fn proxy_present(started: bool) -> ProxyPresent {
-    if started { ProxyPresent::Make } else { ProxyPresent::Skip }
+fn present_plan(
+    gate: crate::xefg::PresentGate,
+    started: crate::xefg::PresentStart,
+) -> PresentPlan {
+    use crate::xefg::{PresentGate, PresentStart};
+    if gate != PresentGate::Presenting {
+        return PresentPlan::Skip;
+    }
+    match started {
+        PresentStart::Present => PresentPlan::Proxy,
+        PresentStart::RetakeBase => PresentPlan::Base,
+        PresentStart::Retire => PresentPlan::Skip,
+    }
 }
 
 /// Whether a native chain may not replace the presenter yet: a retiring
@@ -15742,11 +15793,30 @@ fn xefg_must_retire(retiring: bool, unsupported: bool) -> bool {
 #[cfg(test)]
 #[test]
 fn xefg_refused_present_id_never_presents_and_retires_before_native() {
-    // A marker / SetPresentId refusal makes the proxy Present be skipped...
-    assert_eq!(proxy_present(false), ProxyPresent::Skip);
-    assert_eq!(proxy_present(true), ProxyPresent::Make);
-    // ...and a proxy that had to retire is never replaced by a native chain
-    // until its teardown completed; an unsupported output likewise.
+    use crate::xefg::{PresentGate, PresentStart};
+    // A refused present id while the proxy can still stop: the base frame
+    // is presented through the retaken, untagged list.
+    assert_eq!(
+        present_plan(PresentGate::Presenting, PresentStart::RetakeBase),
+        PresentPlan::Base
+    );
+    // A refused id whose disable is refused too: no DXGI Present at all;
+    // the proxy is retired first and native presentation follows.
+    assert_eq!(
+        present_plan(PresentGate::Presenting, PresentStart::Retire),
+        PresentPlan::Skip
+    );
+    // A tagging/disable refusal also skips the Present.
+    assert_eq!(
+        present_plan(PresentGate::Retire, PresentStart::Present),
+        PresentPlan::Skip
+    );
+    assert_eq!(
+        present_plan(PresentGate::Presenting, PresentStart::Present),
+        PresentPlan::Proxy
+    );
+    // A proxy that must retire is never replaced by a native chain until
+    // its teardown completed; an unsupported output likewise.
     assert!(xefg_must_retire(true, false));
     assert!(xefg_must_retire(false, true));
     assert!(!xefg_must_retire(false, false));
@@ -15764,7 +15834,7 @@ enum SubmitOutcome<'a> {
 
 #[cfg(test)]
 mod xefg_order_tests {
-    use super::{PresentAttempt, XefgInputOrder, xefg_ordering};
+    use super::{PresentAttempt, XefgInputOrder, xefg_ordering, xefg_producer_wait};
     use crate::queues::{COMPUTE, GRAPHICS};
 
     #[test]
@@ -15811,6 +15881,19 @@ mod xefg_order_tests {
             assert!(!stale.accepted);
             assert_eq!(stale.wait, None);
         }
+
+        // Frame N+1's producer (compute) must wait for frame N's graphics
+        // consumption before it overwrites the reused input copies.
+        let consumption = XefgInputOrder {
+            recording: 9,
+            queue: GRAPHICS,
+            fence: 4,
+        };
+        assert_eq!(xefg_producer_wait(consumption, COMPUTE), Some(4));
+        // Same queue: submission order is enough.
+        assert_eq!(xefg_producer_wait(consumption, GRAPHICS), None);
+        // Nothing tracked: no wait.
+        assert_eq!(xefg_producer_wait(XefgInputOrder::default(), COMPUTE), None);
     }
 }
 
@@ -18642,6 +18725,25 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Name this frame before recording: a refused present id can still
+        // retake the untagged base frame, and PRESENT_START is emitted only
+        // later, at the actual Present, after the id succeeded.
+        let xefg_id = xell.map(crate::reflex::XellFrame::id);
+        let started = match p.xefg.as_mut() {
+            Some(xefg) => xefg.name_present(xefg_id),
+            None => crate::xefg::PresentStart::Present,
+        };
+        if started == crate::xefg::PresentStart::Retire {
+            // Terminal refusal: skip this Present entirely; the next present
+            // retires the proxy before a native chain replaces it.
+            return None;
+        }
+        // A refused name records the base frame without the token.
+        let record_token = if started == crate::xefg::PresentStart::RetakeBase {
+            None
+        } else {
+            xell
+        };
         // Consume each capture even if the frame will fall back to plain Present.
         let hudless = p.xefg.as_ref().and_then(|_| crate::hudless::presented_for_xefg(texture));
         // The tagged pass, or one retake without tags when the host refused
@@ -18726,9 +18828,9 @@ impl Host {
                         // are blended. The SDK records that copy on this same list.
                         (!over.is_empty()).then_some(XefgHudless::BeforeSeparatePlanes(&back))
                     });
-                // Only the first pass carries this frame's XeLL token; the
-                // retake presents the base frame through.
-                let token = (attempt == PresentAttempt::Tagged).then_some(xell).flatten();
+                // Only the first pass carries this frame's XeLL token; a
+                // refused name or a retake presents the base frame through.
+                let token = (attempt == PresentAttempt::Tagged).then_some(record_token).flatten();
                 gate = crate::dlssfg::tag_xefg(
                     xefg,
                     copy,
@@ -18739,6 +18841,10 @@ impl Host {
                     token,
                 );
             }
+            // The call-site composition: tagging gate + whether the SDK
+            // named the frame decides proxy Present, base-frame Present, or
+            // none (terminal retirement).
+            let plan = present_plan(gate, started);
             for plane in &over {
                 crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
             }
@@ -18808,26 +18914,21 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            if gate == crate::xefg::PresentGate::Presenting {
+            if plan != PresentPlan::Skip {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                let mut proxy_presented = true;
                 if let Some(xefg) = p.xefg.as_mut() {
-                    // PresentStart/SetPresentId stand immediately before
-                    // the actual Present; PresentEnd immediately after.
-                    let id = xell.map(crate::reflex::XellFrame::id);
-                    if proxy_present(xefg.present_starting(id)) == ProxyPresent::Make {
-                        let result = self.present_swap_chain_xefg(swap_chain);
-                        let generated = xefg.presented(result == windows::Win32::Foundation::S_OK, id);
-                        crate::overlay::perf::presented_many(u64::from(generated));
-                        presented(result);
-                    } else {
-                        // The SDK refused to name this frame: no DXGI
-                        // Present through the proxy now. The proxy is
-                        // retained; the top-of-present gate retires it (if
-                        // terminal) before native presentation returns.
-                        proxy_presented = false;
-                    }
+                    // The frame was named before recording. PRESENT_START
+                    // stands immediately before the actual Present and only
+                    // for a name that succeeded (proxy plan), so a refused
+                    // id never leaves an unmatched marker; PresentEnd
+                    // follows the Present.
+                    let marker = (plan == PresentPlan::Proxy).then_some(xefg_id).flatten();
+                    xefg.present_starting(marker);
+                    let result = self.present_swap_chain_xefg(swap_chain);
+                    let generated = xefg.presented(result == windows::Win32::Foundation::S_OK, marker);
+                    crate::overlay::perf::presented_many(u64::from(generated));
+                    presented(result);
                 } else {
                     if streamline {
                         crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
@@ -18837,7 +18938,7 @@ impl Host {
                         crate::slfg::after_present();
                     }
                 }
-                if proxy_presented && flown != 0 {
+                if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }

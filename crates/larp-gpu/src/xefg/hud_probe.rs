@@ -119,6 +119,10 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 presenter.xell.marker(id, 0);
                 presenter.xell.marker(id, 1);
                 presenter.xell.marker(id, 2);
+                assert_eq!(
+                    presenter.name_present(Some(id)),
+                    super::PresentStart::Present
+                );
                 let gate = presenter.before_present(
                     &list,
                     frame,
@@ -150,7 +154,7 @@ fn xefg_hud_toggle_presents_with_and_without_pre_overlay_input() -> windows::cor
                 queue.ExecuteCommandLists(&[Some(command.clone())]);
                 assert_eq!(gate, super::PresentGate::Presenting);
                 presenter.xell.marker(id, 3);
-                assert!(presenter.present_starting(Some(id)));
+                presenter.present_starting(Some(id));
                 let result = proxy.Present(0, DXGI_PRESENT(0));
                 generated += presenter.presented(result == S_OK, Some(id));
                 queue.Signal(&fence, frame)?;

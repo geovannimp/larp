@@ -239,6 +239,19 @@ pub(crate) enum PresentGate {
     Retire,
 }
 
+/// Whether the SDK named this frame for the proxy Present.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PresentStart {
+    /// `SetPresentId` took the frame: tag and present normally.
+    Present,
+    /// The frame could not be named while the proxy still runs: record the
+    /// list once without the token so the base frame is presented.
+    RetakeBase,
+    /// The frame could not be named and the disable was refused too: skip
+    /// this Present and retire the proxy first.
+    Retire,
+}
+
 impl Retirement {
     fn refuse(&mut self) {
         self.terminal = true;
@@ -997,6 +1010,10 @@ impl Presentation {
             Err(error) => return Err(CreateFailure::Retiring(made, error.to_string())),
         };
         crate::reflex::publish_xell(made.xell.clone());
+        // A recoverable refusal (an unsupported output, an ineligible
+        // creation attempt) must not make a later successful proxy report
+        // unavailable: ready wins once it is ready.
+        INITIALIZATION_FAILED.store(false, Ordering::Release);
         READY.store(true, Ordering::Release);
         tracing::info!(
             max_multiplier = INTERPOLATED_FRAMES + 1,
@@ -1242,28 +1259,40 @@ impl Presentation {
         }
     }
 
-    /// Brackets the actual proxy Present (`id`: this frame's XeLL id) and
-    /// names it to `xefgSwapChainSetPresentId`. Returns whether the proxy
-    /// Present may be made now: a frame with no XeLL token presents through
-    /// without an id or markers; a marker or present-id failure skips this
-    /// Present and invalidates history (retiring the proxy if the disable is
-    /// refused), so the host never presents an unnamed frame.
-    pub(crate) fn present_starting(&mut self, id: Option<u32>) -> bool {
-        let Some(id) = id else { return true };
+    /// Names this frame to `xefgSwapChainSetPresentId` before the list is
+    /// recorded, so a refused id can still retake the base frame.
+    /// `PRESENT_START` is only emitted later (`present_starting`), after the
+    /// id succeeded: a failed id never leaves an unmatched marker.
+    pub(crate) fn name_present(&mut self, id: Option<u32>) -> PresentStart {
+        let Some(id) = id else { return PresentStart::Present };
         if self.retirement.retiring() {
-            return false;
+            return PresentStart::Retire;
+        }
+        // SAFETY: this context and the frame's id.
+        let named = unsafe { (self.api.set_present_id)(self.fg, id) == SUCCESS };
+        if named {
+            return PresentStart::Present;
+        }
+        self.diagnostic("present id", -1);
+        GENERATED.store(0, Ordering::Relaxed);
+        match self.stop_generating() {
+            PresentGate::Presenting => PresentStart::RetakeBase,
+            PresentGate::Retire => PresentStart::Retire,
+        }
+    }
+
+    /// `PRESENT_START`, immediately before the actual proxy Present. The
+    /// frame was named already; a marker failure is recorded but does not
+    /// cancel a named Present.
+    pub(crate) fn present_starting(&mut self, id: Option<u32>) {
+        let Some(id) = id else { return };
+        if self.retirement.retiring() {
+            return;
         }
         // SAFETY: this context and the frame's id; the next call is Present.
-        let named = unsafe {
-            self.xell.marker(id, XELL_PRESENT_START)
-                && (self.api.set_present_id)(self.fg, id) == SUCCESS
-        };
-        if !named {
-            self.diagnostic("present id", -1);
-            GENERATED.store(0, Ordering::Relaxed);
-            let _ = self.stop_generating();
+        if !self.xell.marker(id, XELL_PRESENT_START) {
+            self.diagnostic("present start", -1);
         }
-        named
     }
 
     pub(crate) fn presented(&mut self, success: bool, id: Option<u32>) -> u32 {

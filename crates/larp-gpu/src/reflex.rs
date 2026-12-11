@@ -328,6 +328,9 @@ struct Frame {
     number: u64,
     ticked: bool,
     xell: bool,
+    /// The epoch of the session whose `xellSleep` timed this tick, 0 for
+    /// none. A token from a replaced session never matches.
+    xell_epoch: u64,
 }
 
 /// A XeLL frame token: the session that gave it and the frame's id. A token
@@ -359,8 +362,10 @@ static XELL: Mutex<Option<Arc<XellSession>>> = Mutex::new(None);
 /// stale from then on).
 static XELL_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The tick whose `xellSleep` succeeded and whose frame the render thread
-/// may carry to this present, 0 for none.
+/// may carry to this present, 0 for none; and the epoch of the session
+/// that slept it.
 static XELL_TICK: AtomicU64 = AtomicU64::new(0);
+static XELL_EPOCH_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// The epoch a new XeLL session takes: never one an earlier session had.
 pub(crate) fn next_xell_epoch() -> u64 {
@@ -403,15 +408,18 @@ pub(crate) fn xefg_submitting() -> Option<XellFrame> {
     xell_token(frame, Some(session.epoch()))
 }
 
-/// For tests and the decision below: the token a frame `frame` gives, with
-/// the epoch of the published session.
+/// The token a frame gives, only while the session that slept it is still
+/// the published one. `epoch` is the published session's epoch: a frame
+/// straddling a proxy replacement gives none.
 fn xell_token(frame: Frame, epoch: Option<u64>) -> Option<XellFrame> {
-    if !frame.xell || !frame.ticked || frame.number == 0 {
+    if !frame.xell || !frame.ticked || frame.number == 0 || frame.xell_epoch == 0 {
         return None;
     }
-    let epoch = epoch?;
+    if epoch != Some(frame.xell_epoch) {
+        return None;
+    }
     let id = frame.number as u32;
-    (id != 0).then_some(XellFrame::new(epoch, id))
+    (id != 0).then_some(XellFrame::new(frame.xell_epoch, id))
 }
 
 /// Frames whose token item the render thread has posted and the submit
@@ -489,6 +497,7 @@ pub fn tick_begin() {
         // its input, and no NVAPI or Streamline call at all.
         let frame = number();
         XELL_TICK.store(0, Relaxed);
+        XELL_EPOCH_TICK.store(0, Relaxed);
         if let Some(session) = xell_session() {
             let id = frame as u32;
             let _zone = larp_tracy::zone!("XeLL: the sleep before the game tick");
@@ -499,6 +508,9 @@ pub fn tick_begin() {
             }
             slept(before.elapsed().as_micros() as u64);
             if id != 0 && !refused {
+                // The frame remembers the session that slept it; a later
+                // replacement cannot tag this frame onto itself.
+                XELL_EPOCH_TICK.store(session.epoch(), Relaxed);
                 XELL_TICK.store(frame, Relaxed);
             }
             if id != 0 {
@@ -578,17 +590,20 @@ pub fn frame_posted(token: u64) {
     }
     let frame = if built != 0 {
         // A tick gave this frame; XeLL may time it only if that tick's
-        // sleep succeeded.
+        // sleep succeeded, with the epoch of the session that slept it.
+        let slept = xell && built == XELL_TICK.load(Relaxed);
         Frame {
             number: built,
             ticked: true,
-            xell: xell && built == XELL_TICK.load(Relaxed),
+            xell: slept,
+            xell_epoch: if slept { XELL_EPOCH_TICK.load(Relaxed) } else { 0 },
         }
     } else {
         Frame {
             number: number(),
             ticked: false,
             xell: false,
+            xell_epoch: 0,
         }
     };
     let mut submitting = submitting();
@@ -759,6 +774,7 @@ mod tests {
             number: 7,
             ticked: true,
             xell: true,
+            xell_epoch: 11,
         };
         sleeps += 1; // tick_begin's xellSleep(7)
         events.push((7, Kind::SimulationStart as u32));
@@ -781,72 +797,35 @@ mod tests {
     fn a_frame_without_a_tick_sleep_or_with_a_replaced_session_is_not_timed() {
         // A loading/menu frame, a failed sleep and a missing session give no
         // token, so no inputs are stamped and the proxy presents through.
+        let slept = Frame {
+            number: 7,
+            ticked: true,
+            xell: true,
+            xell_epoch: 1,
+        };
         assert_eq!(
-            xell_token(
-                Frame {
-                    number: 7,
-                    ticked: false,
-                    xell: true
-                },
-                Some(1)
-            ),
+            xell_token(Frame { ticked: false, ..slept }, Some(1)),
             None
         );
         assert_eq!(
-            xell_token(
-                Frame {
-                    number: 7,
-                    ticked: true,
-                    xell: false
-                },
-                Some(1)
-            ),
+            xell_token(Frame { xell: false, ..slept }, Some(1)),
             None
         );
         assert_eq!(
-            xell_token(
-                Frame {
-                    number: 0,
-                    ticked: true,
-                    xell: true
-                },
-                Some(1)
-            ),
+            xell_token(Frame { number: 0, ..slept }, Some(1)),
             None
         );
-        assert_eq!(
-            xell_token(
-                Frame {
-                    number: 7,
-                    ticked: true,
-                    xell: true
-                },
-                None
-            ),
-            None
-        );
-        // A token from a replaced session never equals a new one, even for
-        // the same frame number.
-        let old = xell_token(
-            Frame {
-                number: 7,
-                ticked: true,
-                xell: true,
-            },
-            Some(1),
-        )
-        .unwrap();
-        let new = xell_token(
-            Frame {
-                number: 7,
-                ticked: true,
-                xell: true,
-            },
-            Some(2),
-        )
-        .unwrap();
-        assert_ne!(old, new);
-        assert_ne!(old.id(), 0);
+        assert_eq!(xell_token(slept, None), None);
+        // A frame whose sleep used epoch 1 but whose present sees epoch 2
+        // (the proxy was replaced between them) is not timed: it must not
+        // tag onto a session that never slept it.
+        assert_eq!(xell_token(slept, Some(2)), None);
+        let token = xell_token(slept, Some(1)).expect("same sleeping session");
+        assert_eq!(token, XellFrame::new(1, 7));
+        // In any case a token from one session never equals another's, even
+        // for the same frame number.
+        assert_ne!(XellFrame::new(1, 7), XellFrame::new(2, 7));
+        assert_ne!(token.id(), 0);
     }
 
     #[test]
