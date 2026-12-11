@@ -331,9 +331,11 @@ pub fn run(
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     larp_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    // Bounded XeSS retirement after the title has stopped presenting, before
+    // the exit path runs: a no-op unless its proxy is live.
+    larp_gpu::shutdown_xefg();
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
