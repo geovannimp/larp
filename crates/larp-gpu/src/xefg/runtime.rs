@@ -79,14 +79,25 @@ impl Drop for Module {
     }
 }
 
-/// The fixed pair under `dir`, both verified before either loads, then loaded
-/// with XeLL first. `load` is the one OS step, so a test can prove nothing
-/// loads until both files check out.
+/// The pinned pair under `dir`, both verified before either loads, then
+/// loaded with XeLL first. `load` is the one OS step, so a test can prove
+/// nothing loads until both files check out.
 pub(crate) fn load_pair(
     dir: &Path,
+    load: impl FnMut(&Path) -> Result<Module, String>,
+) -> Result<(Module, Module), String> {
+    load_pair_with(dir, &XELL, &FG, load)
+}
+
+/// [`load_pair`] for the two files it is given; production always passes the
+/// pinned pair, while a test can substitute fixtures that are actually written.
+fn load_pair_with(
+    dir: &Path,
+    xell: &RuntimeFile,
+    fg: &RuntimeFile,
     mut load: impl FnMut(&Path) -> Result<Module, String>,
 ) -> Result<(Module, Module), String> {
-    if let Some(name) = preloaded() {
+    if let Some(name) = preloaded([xell, fg]) {
         return Err(format!(
             "{name} was already loaded into this process, so it was not the verified file; \
              remove the other copy and restart"
@@ -94,16 +105,16 @@ pub(crate) fn load_pair(
     }
     let dir = std::path::absolute(dir)
         .map_err(|error| format!("could not resolve {}: {error}", dir.display()))?;
-    let xell_path = dir.join(XELL.name);
-    let fg_path = dir.join(FG.name);
+    let xell_path = dir.join(xell.name);
+    let fg_path = dir.join(fg.name);
     // Both handles stay open until both libraries have loaded: a file
     // replaced on disk meanwhile cannot be the one this process runs.
-    let xell_file = verify_runtime(&xell_path, XELL.length, XELL.sha256)?;
-    let fg_file = verify_runtime(&fg_path, FG.length, FG.sha256)?;
-    let xell = load(&xell_path)?;
-    let fg = load(&fg_path)?;
+    let xell_file = verify_runtime(&xell_path, xell.length, xell.sha256)?;
+    let fg_file = verify_runtime(&fg_path, fg.length, fg.sha256)?;
+    let xell_module = load(&xell_path)?;
+    let fg_module = load(&fg_path)?;
     drop((xell_file, fg_file));
-    Ok((xell, fg))
+    Ok((xell_module, fg_module))
 }
 
 /// Opens `path` read-only and returns it only when its exact length and
@@ -149,8 +160,8 @@ fn wide(name: &str) -> Vec<u16> {
 
 /// One of the pair's names already in this process: its code and
 /// configuration were not checked by this path, so no proxy is made.
-fn preloaded() -> Option<&'static str> {
-    for file in [&XELL, &FG] {
+fn preloaded(files: [&RuntimeFile; 2]) -> Option<&'static str> {
+    for file in files {
         let name = wide(file.name);
         // SAFETY: a NUL-terminated module name; the returned handle is not ours.
         let module: HMODULE = unsafe { GetModuleHandleW(name.as_ptr()) };
@@ -297,9 +308,21 @@ mod tests {
         dir
     }
 
+    /// A spec for the pinned name, but with the fixture's size and digest, so
+    /// the two written files can actually be verified and loaded.
+    fn fixture(file: &RuntimeFile) -> RuntimeFile {
+        RuntimeFile {
+            name: file.name,
+            length: FIXTURE.len() as u64,
+            sha256: FIXTURE_SHA256,
+        }
+    }
+
     #[test]
     fn xefg_refuses_modified_or_incomplete_runtime() {
         let dir = scratch("verify");
+        let xell = fixture(&XELL);
+        let fg = fixture(&FG);
         let missing = dir.join(XELL.name);
         let error = verify_runtime(&missing, XELL.length, XELL.sha256).unwrap_err();
         assert!(error.contains("libxell.dll"), "{error}");
@@ -323,28 +346,32 @@ mod tests {
         let error = verify_runtime(&mutated, FIXTURE.len() as u64, FIXTURE_SHA256).unwrap_err();
         assert!(error.contains("modified") || error.contains("did not match"), "{error}");
 
-        // Both files are checked before either module is loaded: with the
-        // second file mutated, the loader is never called.
+        // Both files are checked before either module is loaded: XeLL checks
+        // out here, and the mutated second file names itself before any load.
         fs::write(dir.join(XELL.name), FIXTURE).unwrap();
         fs::write(dir.join(FG.name), &bytes).unwrap();
         let loads = Cell::new(0);
-        let result = load_pair(&dir, |_| {
+        let result = load_pair_with(&dir, &xell, &fg, |_| {
             loads.set(loads.get() + 1);
             Ok(Module(0))
         });
-        assert!(result.is_err());
+        let error = match result {
+            Ok(_) => panic!("a mutated second runtime file must not load"),
+            Err(error) => error,
+        };
+        assert!(error.contains(FG.name), "{error}");
         assert_eq!(loads.get(), 0, "no module may load before both files check out");
 
-        // A verified pair loads XeLL before the frame generation library.
+        // A verified fixture pair loads XeLL before the frame generation library.
         fs::write(dir.join(FG.name), FIXTURE).unwrap();
         let order = RefCell::new(Vec::new());
-        let (xell, fg) = load_pair(&dir, |path| {
+        let (xell_module, fg_module) = load_pair_with(&dir, &xell, &fg, |path| {
             order.borrow_mut().push(path.file_name().unwrap().to_string_lossy().into_owned());
             Ok(Module(0))
         })
         .unwrap();
         assert_eq!(*order.borrow(), [XELL.name, FG.name]);
-        drop((xell, fg));
+        drop((xell_module, fg_module));
         let _ = fs::remove_dir_all(&dir);
     }
 }
