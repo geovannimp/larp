@@ -335,7 +335,7 @@
         "setting.fov_third_vehicle.label": "FOV: third person, vehicle",
         "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
         "setting.frame_generation.label": "Frame generation",
-        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). XeSS Frame Generation makes 2x with XeLL and needs a restart when switching to or from it. Each works with each upscaler.",
         "setting.frame_generator.label": "Frame generator",
         "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
         "setting.frame_rate.label": "Frame-rate cap",
@@ -440,6 +440,7 @@
         "setting.start_reason.rt_local_shadows": "the title takes the value while it runs, but draws with it only once its renderer's resources are made again",
         "setting.start_reason.upload_buffers": "host GPU upload buffers are chosen once at device startup",
         "setting.start_reason.weather_fix": "the hook is installed once before the title starts",
+        "setting.start_reason.xefg": "switching to or from XeSS Frame Generation changes the swap chain",
         "setting.subsurface_scatter_quality.about": "Quality of subsurface scattering (skin and the like).",
         "setting.subsurface_scatter_quality.label": "Subsurface scattering",
         "setting.sync_interval.about": "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
@@ -572,6 +573,10 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
-        "status.waits_frame_reset": "Waits for the title's frame reset."
+        "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "status.xefg_active": "XeSS Frame Generation is active ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation is unavailable: {0}. Presenting without frame generation.",
+        "status.xefg_starting": "The XeSS Frame Generation swap chain has not initialized yet.",
+        "status.xefg_waiting": "XeSS Frame Generation is waiting for compatible upscaler inputs."
     }
 }

@@ -215,6 +215,7 @@ pub(super) fn when_localized(when: When) -> String {
 fn start_reason_key(why: &str) -> Option<&'static str> {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "switching to or from XeSS Frame Generation changes the swap chain" => "setting.start_reason.xefg",
         "the display is told to the title, and the swap chain's colour space chosen, once at start" => {
             "setting.start_reason.hdr_output"
         },

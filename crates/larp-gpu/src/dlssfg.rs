@@ -180,8 +180,25 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 6 XeSS Frame Generation, 0 the default. 5 is reserved for
+/// ANR's generator (#3384) and is not a choice here.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+/// XeSS Frame Generation, whose swap chain the SDK owns (#2422). It is a
+/// presentation choice, not a generator of the layer's pacer.
+const XEFG: u32 = 6;
+
+/// Whether the explicit XeSS proxy was selected. Only the proxy's own
+/// state then answers [`offered`], [`status`] and the frame counts.
+pub(crate) fn xefg_requested() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == XEFG
+}
+
+/// For the settings menu: whether XeSS Frame Generation is the chosen
+/// provider (its status is shown even on a row fixed by the environment).
+pub fn xefg_selected() -> bool {
+    xefg_requested()
+}
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -263,6 +280,9 @@ fn chosen() -> Generator {
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
+    if xefg_requested() {
+        return Err("XeSS Frame Generation uses its own swap chain".to_owned());
+    }
     let generator = chosen();
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
@@ -279,18 +299,18 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
-    wanted().1
+    // The proxy makes one generated frame to each: 2x, whatever count was
+    // stored, and pass-through while it has not initialized.
+    if xefg_requested() && crate::xefg::ready() { count.min(1) } else { wanted().1 }
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 6 XeSS Frame
+/// Generation; `None`: the default, DLSS where it can generate, else FSR),
+/// from any thread at any time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=4)) => n,
-            _ => 0,
-        },
+        // 5 stays unassigned: ANR's generator (#3384) is not this one.
+        which.filter(|value| matches!(*value, 1..=4 | XEFG)).unwrap_or(0),
         Relaxed,
     );
 }
@@ -301,6 +321,16 @@ pub fn status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if xefg_requested() {
+        let mut said = crate::xefg::status();
+        // One generated frame to each: the requested count is not rewritten,
+        // the cap is shown where it differs.
+        if asked > 1 {
+            said.push(' ');
+            said.push_str(&larp_core::i18n::format("status.fg_most", &[&2]));
+        }
+        return said;
     }
     if let Some(said) = crate::slfg::status() {
         return said;
@@ -355,6 +385,10 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    // The proxy's frames are presented by the SDK, not by the native pacer.
+    if xefg_requested() {
+        return (generator, 0);
+    }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -922,8 +956,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // The proxy swap chains tag the same copies.
+    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::ready()) && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1131,6 +1165,108 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+}
+
+/// The source of a pre-overlay image on the present list.
+pub(crate) enum XefgHudless<'a> {
+    Captured(Arc<ID3D12Resource>),
+    BeforeSeparatePlanes(&'a ID3D12Resource),
+}
+
+/// Consume the inputs from the upscaler dispatch that was actually
+/// submitted and tag them for the XeSS proxy on `list`, the present's copy
+/// list. With no valid inputs the proxy presents the base frame.
+pub(crate) fn tag_xefg(
+    presenter: &mut crate::xefg::Presentation,
+    list: &HostList,
+    frame: u64,
+    output: [u32; 2],
+    plain: bool,
+    hudless: Option<XefgHudless<'_>>,
+) {
+    let inputs = held(&SUBMITTED).take();
+    let view = inputs.as_ref().filter(|_| asked() > 0 && !plain).and_then(|input| {
+        if !input.depth_inverted
+            || input.vectors_jittered
+            || input.vectors_size != input.render
+            || input.vectors_at_output
+            || !input.render.into_iter().zip(output).all(|(render, out)| render > 0 && render <= out)
+        {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Relaxed) {
+                tracing::warn!(
+                    render = ?input.render, motion = ?input.vectors_size, ?output,
+                    inverted = input.depth_inverted, jittered = input.vectors_jittered,
+                    at_output = input.vectors_at_output, "XeSS frame generation: incompatible depth or motion vectors"
+                );
+            }
+            return None;
+        }
+        let flatten = |matrix: M4| std::array::from_fn(|i| matrix[i / 4][i % 4] as f32);
+        let view = input.camera.as_ref().and_then(|camera| View::of(camera, input));
+        if let Some(view) = view {
+            Some((flatten(view.from_world), flatten(view.to_clip)))
+        } else {
+            // Full-screen motion vectors already carry camera motion. Use the
+            // dispatch's projection if a matching viewport pose isn't available.
+            crate::xefg::dispatch_matrices(input.render, input.planes, input.fov)
+        }
+    });
+    let Some((inputs, (view, projection))) = inputs.zip(view) else {
+        presenter.before_present(&list.list, frame, None);
+        return;
+    };
+
+    let textures = [&inputs.copies.depth, &inputs.copies.vectors];
+    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: the list is open. Both copies are left in INPUT_REST by the
+    // submitted dispatch, and the SDK returns them to their incoming state.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, INPUT_REST, copy_source))) };
+    let hudless = hudless.filter(|_| crate::hudless::wanted() && crate::xefg::hudless_wanted());
+    let hudless_resource = match &hudless {
+        Some(XefgHudless::Captured(texture)) => {
+            Some((texture.as_ref(), D3D12_RESOURCE_STATE_COPY_DEST, "single-plane capture"))
+        }
+        Some(XefgHudless::BeforeSeparatePlanes(back)) => {
+            Some((*back, D3D12_RESOURCE_STATE_RENDER_TARGET, "before separate title planes"))
+        }
+        None => None,
+    };
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: HUD capture leaves its texture in COPY_DEST, or the present list
+        // has prepared its back buffer as a render target for the title planes.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, state, copy_source)]);
+        }
+    }
+    presenter.before_present(
+        &list.list,
+        frame,
+        Some(crate::xefg::Frame {
+            depth: textures[0],
+            motion: textures[1],
+            hudless: hudless_resource.map(|(texture, _, source)| (texture, output, source)),
+            render: inputs.render,
+            view,
+            projection,
+            jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
+            motion_scale: inputs.vectors_scale,
+            reset: inputs.reset,
+        }),
+    );
+    if let Some((texture, state, _)) = hudless_resource {
+        // SAFETY: the SDK records its copy now and returns the resource to COPY_SOURCE.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, copy_source, state)]);
+        }
+    }
+    if let Some(XefgHudless::Captured(texture)) = hudless {
+        // The pool reservation must survive until the tagging list retires.
+        list.hold(Box::new(texture));
+    }
+    // SAFETY: restore both textures for their next use by the upscaler.
+    unsafe { list.list.ResourceBarrier(&textures.map(|tex| transition(tex, copy_source, INPUT_REST))) };
+    list.hold(Box::new(inputs.copies));
 }
 
 /// A list of ours and its allocator, our fence's value behind its last

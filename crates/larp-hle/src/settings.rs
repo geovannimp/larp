@@ -74,6 +74,19 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        self.when_value(live, self.wanted)
+    }
+
+    /// [`Self::when`] for a proposed `candidate` value (not yet applied):
+    /// switching to or from the XeSS proxy recreates the swap chain, so it
+    /// waits for the next start whichever way the value goes.
+    fn when_value(&self, live: bool, candidate: Pick) -> When {
+        if self.def.target == Target::FrameGenerator {
+            let is_xefg = |pick: Pick| pick.is_some_and(|i| self.def.choices[i].text == "xefg");
+            if is_xefg(candidate) != is_xefg(self.running) {
+                return When::Start("switching to or from XeSS Frame Generation changes the swap chain");
+            }
+        }
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
@@ -343,6 +356,8 @@ fn env_with(
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            // 6 is XeSS Frame Generation; 5 stays reserved (ANR) and is not XeSS.
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -443,7 +458,7 @@ fn env_values(s: &Setting) -> String {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
         Target::Upscaler => format!("{}, or 0 to 3", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 4 or 6", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
@@ -512,6 +527,10 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    // The provider's own name, not a translated word.
+    if target == Target::FrameGenerator && text == "xefg" {
+        return "XeSS Frame Generation".to_owned();
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -1430,13 +1449,56 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
         env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, menu, parse, put, state,
         test_globals,
     };
+
+    /// The frame generator option and the choice index of a choice's text.
+    fn frame_generator_opt(wanted: Option<usize>, running: Option<usize>) -> (Opt, usize, usize) {
+        let def = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator).unwrap();
+        let at = |text: &str| def.choices.iter().position(|c| c.text == text).unwrap();
+        (Opt { def, wanted, running, queued: None, title: None, env: None }, at("fsr"), at("xefg"))
+    }
+
+    #[test]
+    fn xefg_is_a_restart_boundary() {
+        let (mut opt, fsr, xefg) = frame_generator_opt(Some(0), Some(0));
+        // FSR -> XeSS and XeSS -> default recreate the swap chain.
+        assert!(matches!(opt.when_value(true, Some(xefg)), When::Start(_)));
+        assert_eq!(opt.when_value(true, Some(fsr)), When::Now);
+        opt.running = Some(xefg);
+        assert!(matches!(opt.when_value(true, None), When::Start(_)));
+        // XeSS -> XeSS stays live.
+        assert_eq!(opt.when_value(true, Some(xefg)), When::Now);
+        // FSR -> MVFG is the native pacer's own choice: live.
+        let mvfg = opt.def.choices.iter().position(|c| c.text == "mvfg").unwrap();
+        opt.running = Some(fsr);
+        assert_eq!(opt.when_value(true, Some(mvfg)), When::Now);
+        // The live count row (off -> on) is not a generator change.
+        let count = SETTINGS.iter().find(|s| s.target == Target::FrameGeneration).unwrap();
+        let count_opt = Opt { def: count, wanted: Some(0), running: Some(0), queued: None, title: None, env: None };
+        assert_eq!(count_opt.when_value(true, Some(1)), When::Now);
+    }
+
+    #[test]
+    fn xefg_generator_env_does_not_change_other_choice_ids() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator).unwrap();
+        assert_eq!(own_env(def, "xefg"), Some(("xefg".to_owned(), 6.0)));
+        assert_eq!(own_env(def, "XEFG"), Some(("XEFG".to_owned(), 6.0)));
+        assert_eq!(own_env(def, "6"), Some(("6".to_owned(), 6.0)));
+        // 5 is reserved for ANR: not XeSS, and not a generator alias.
+        assert_eq!(own_env(def, "5"), None);
+        // No other target reads 6 (or "xefg") as a generator.
+        let upscaler = SETTINGS.iter().find(|s| s.target == Target::Upscaler).unwrap();
+        assert_eq!(own_env(upscaler, "6"), None);
+        assert_eq!(own_env(upscaler, "xefg"), None);
+        let count = SETTINGS.iter().find(|s| s.target == Target::FrameGeneration).unwrap();
+        assert_eq!(own_env(count, "6"), Some(("6".to_owned(), 5.0)));
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

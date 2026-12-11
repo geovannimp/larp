@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 
 use crate::modules::gameinput::mouse;
 
@@ -883,7 +883,19 @@ fn view(s: &mut State) -> View {
                 }
             }
             match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+                (Some((text, _)), Some(var)) => {
+                    notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text]));
+                    // The proxy's own state still matters when the row is fixed by
+                    // the environment: it may be running, waiting or unavailable.
+                    if matches!(opt.def.target, Target::FrameGeneration | Target::FrameGenerator)
+                        && larp_gpu::dlssfg::xefg_selected()
+                    {
+                        let status = super::ours_status(opt.def.target);
+                        if !status.is_empty() {
+                            notes.push(format!("\t{status}"));
+                        }
+                    }
+                }
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);

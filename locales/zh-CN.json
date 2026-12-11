@@ -338,7 +338,7 @@
         "setting.fov_third_vehicle.label": "视野：第三人称，载具",
         "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x，FSR 固定生成 1 帧）。需开启 DLSS 或 FSR 超分。",
         "setting.frame_generation.label": "帧生成",
-        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
+        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。XeSS Frame Generation 使用 XeLL 提供 2 倍帧生成，切换至或离开它需要重启。",
         "setting.frame_generator.label": "帧生成器",
         "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
         "setting.frame_rate.label": "帧率上限",
@@ -443,6 +443,7 @@
         "setting.start_reason.rt_local_shadows": "游戏运行时会读取该值，但要等渲染器资源重新创建后才会按它绘制",
         "setting.start_reason.upload_buffers": "主机 GPU 上传缓冲区在设备启动时选定一次",
         "setting.start_reason.weather_fix": "该挂钩仅在程序启动前安装一次",
+        "setting.start_reason.xefg": "切换 XeSS Frame Generation 需要更换交换链",
         "setting.subsurface_scatter_quality.about": "次表面散射品质（皮肤等材质）。",
         "setting.subsurface_scatter_quality.label": "次表面散射",
         "setting.sync_interval.about": "每帧等待屏幕刷新的次数；仅在帧率上限为 0 时生效。",
@@ -575,6 +576,10 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待游戏帧重置。"
+        "status.waits_frame_reset": "等待游戏帧重置。",
+        "status.xefg_active": "XeSS Frame Generation 已启用（{0} 倍）。",
+        "status.xefg_fallback": "XeSS Frame Generation 不可用：{0}。将不使用帧生成进行呈现。",
+        "status.xefg_starting": "XeSS Frame Generation 交换链尚未初始化。",
+        "status.xefg_waiting": "XeSS Frame Generation 正在等待兼容的超分输入。"
     }
 }

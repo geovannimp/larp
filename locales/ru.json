@@ -332,7 +332,7 @@
     "setting.fov_third_vehicle.label": "Обзор: от третьего лица, транспорт",
     "setting.frame_generation.about": "Дополнительные кадры между реальными: от 1 до 5 на каждый кадр (от 2x до 6x; FSR и DittoSR делают 1). Требует DLSS, FSR или DittoSR.",
     "setting.frame_generation.label": "Генерация кадров",
-    "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером.",
+    "setting.frame_generator.about": "Чем генерировать кадры: NVIDIA DLSS FG, AMD FSR, MVFG (встроенный, любая карта, до 6x) или DittoSR (frame_gen=1 в ini). Работает с любым апскейлером. XeSS Frame Generation генерирует 2x с XeLL; для переключения на неё или с неё нужен перезапуск.",
     "setting.frame_generator.label": "Генератор кадров",
     "setting.frame_rate.about": "Целевой лимит кадров в секунду: задаёт интервал кадра и минимальный шаг игрового таймера.",
     "setting.frame_rate.label": "Лимит FPS",
@@ -437,6 +437,7 @@
     "setting.start_reason.rt_local_shadows": "игра принимает значение на ходу, но рисует с ним только после пересоздания ресурсов рендерера",
     "setting.start_reason.upload_buffers": "буферы загрузки GPU хоста выбираются 1 раз при инициализации устройства",
     "setting.start_reason.weather_fix": "хук устанавливается один раз до запуска приложения",
+    "setting.start_reason.xefg": "переключение на XeSS Frame Generation или с неё меняет цепочку буферов",
     "setting.subsurface_scatter_quality.about": "Качество подповерхностного рассеивания (кожа и др.).",
     "setting.subsurface_scatter_quality.label": "Рассеивание кожи (SSS)",
     "setting.sync_interval.about": "Интервал вертикальной синхронизации; ограничивает FPS только при лимите FPS = 0.",
@@ -569,6 +570,10 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xefg_active": "XeSS Frame Generation активна ({0}x).",
+    "status.xefg_fallback": "XeSS Frame Generation недоступна: {0}. Кадры выводятся без генерации.",
+    "status.xefg_starting": "Цепочка буферов XeSS Frame Generation ещё не инициализирована.",
+    "status.xefg_waiting": "XeSS Frame Generation ожидает совместимые данные от апскейлера."
   }
 }

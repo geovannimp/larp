@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -55,7 +55,8 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    !OFF.load(Ordering::Relaxed)
+        && (crate::dlssfg::generated_each() != 0 || crate::xefg::hudless_wanted())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -68,7 +69,7 @@ struct Copied {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    texture: Arc<ID3D12Resource>,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -82,7 +83,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [Arc<ID3D12Resource>; 4],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -179,9 +180,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
     // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    unsafe { list.list.CopyResource(copy.as_ref(), texture) };
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    // The reservation stays live through the XeSS list that reads it too.
+    list.hold(Box::new(copy.clone()));
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -212,7 +214,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resource>> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -241,28 +243,30 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
-    let pending = lock(&HUD_PENDING);
-    let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
-    };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    // The reservation stays live while a copy is pending or submitted, and
+    // through the XeSS command list that reads it.
+    if let Some(texture) = reserve_texture(textures, id) {
+        return Some(texture);
     }
-    drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
     None
+}
+
+/// The first of four textures from `id`'s slot on that no copy, pending,
+/// submitted or tagged into an XeSS list, still shares.
+fn reserve_texture<T>(textures: &[Arc<T>; 4], id: u64) -> Option<Arc<T>> {
+    let start = id as usize % textures.len();
+    textures[start..]
+        .iter()
+        .chain(&textures[..start])
+        .find(|texture| Arc::strong_count(texture) == 1)
+        .cloned()
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -291,6 +295,11 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    presented_for_xefg(shown).map(|texture| texture.as_ref().clone())
+}
+
+/// [`presented`], as the shared copy the XeSS present list also holds.
+pub(crate) fn presented_for_xefg(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -323,4 +332,26 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reserved_hudless_texture_stays_unavailable_until_the_reader_releases_it() {
+        let textures = std::array::from_fn(|slot| Arc::new(slot));
+        let pending = reserve_texture(&textures, 0).unwrap();
+        let held = reserve_texture(&textures, 1).unwrap();
+        let reserved = [
+            reserve_texture(&textures, 2).unwrap(),
+            reserve_texture(&textures, 3).unwrap(),
+        ];
+        assert!(reserve_texture(&textures, 0).is_none());
+        drop(pending);
+        assert_eq!(*reserve_texture(&textures, 1).unwrap(), 0);
+        drop(held);
+        assert_eq!(*reserve_texture(&textures, 1).unwrap(), 1);
+        drop(reserved);
+    }
 }

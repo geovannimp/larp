@@ -334,7 +334,7 @@
         "setting.fov_third_vehicle.label": "FOV: terceira pessoa, veículo",
         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: de um a cinco para cada quadro (2x a 6x; FSR e DittoSR criam um). Requer upscaling DLSS, FSR ou DittoSR.",
         "setting.frame_generation.label": "Geração de quadros",
-        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 6x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler.",
+        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 6x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler. XeSS Frame Generation gera 2x com XeLL e exige reiniciar ao alternar para ele ou a partir dele.",
         "setting.frame_generator.label": "Gerador de quadros",
         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de taxa de quadros",
@@ -439,6 +439,7 @@
         "setting.start_reason.rt_local_shadows": "o jogo aplica o valor enquanto roda, mas só desenha com ele depois que os recursos do renderizador são recriados",
         "setting.start_reason.upload_buffers": "os buffers de upload da GPU do host são escolhidos uma vez na inicialização do dispositivo",
         "setting.start_reason.weather_fix": "o hook é instalado uma vez antes de iniciar o título",
+        "setting.start_reason.xefg": "alternar para ou desde XeSS Frame Generation altera a cadeia de apresentação",
         "setting.subsurface_scatter_quality.about": "Qualidade do espalhamento subsuperficial (pele e semelhantes).",
         "setting.subsurface_scatter_quality.label": "Espalhamento subsuperficial",
         "setting.sync_interval.about": "Atualizações de tela por quadro; define a taxa de quadros somente enquanto o limite de taxa de quadros é 0.",
@@ -571,6 +572,10 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "status.xefg_active": "XeSS Frame Generation está ativo ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation está indisponível: {0}. Quadros são apresentados sem geração.",
+        "status.xefg_starting": "A cadeia de apresentação do XeSS Frame Generation ainda não foi inicializada.",
+        "status.xefg_waiting": "XeSS Frame Generation aguarda dados de upscaler compatíveis."
     }
 }

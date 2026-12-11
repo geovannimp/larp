@@ -1395,11 +1395,16 @@ fn show_classic(s: &State) {
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
-                Tone::Fixed,
-                String::new(),
-            ),
+            (Some((text, _)), Some(var)) => {
+                let xefg = matches!(o.def.target, Target::FrameGeneration | Target::FrameGenerator)
+                    && larp_gpu::dlssfg::xefg_selected();
+                let state = if xefg { super::ours_status(o.def.target) } else { String::new() };
+                (
+                    larp_core::i18n::format("menu.effect.env", &[&var, text]),
+                    Tone::Fixed,
+                    state,
+                )
+            }
             _ => {
                 let when = o.when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {

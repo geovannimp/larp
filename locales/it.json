@@ -335,7 +335,7 @@
         "setting.fov_third_vehicle.label": "FOV: terza persona, veicolo",
         "setting.frame_generation.about": "Immagini generate tra i frame del gioco: da una a cinque per ognuno (da 2x a 6x; FSR e DittoSR ne fanno una). Richiede upscaling DLSS, FSR o DittoSR.",
         "setting.frame_generation.label": "Generazione di frame",
-        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
+        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler. XeSS Frame Generation genera 2x con XeLL e richiede un riavvio quando lo si attiva o disattiva.",
         "setting.frame_generator.label": "Generatore di frame",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
@@ -444,6 +444,7 @@
         "setting.start_reason.rt_local_shadows": "il gioco applica il valore mentre è in esecuzione, ma lo usa nel disegno solo quando le sue risorse di rendering vengono ricreate",
         "setting.start_reason.upload_buffers": "i buffer di upload GPU dell'host vengono scelti una sola volta all'avvio del dispositivo",
         "setting.start_reason.weather_fix": "l'hook viene installato una sola volta prima dell'avvio del titolo",
+        "setting.start_reason.xefg": "passare a XeSS Frame Generation o da esso richiede di ricreare la swap chain",
         "setting.subsurface_scatter_quality.about": "Qualità della diffusione sotto la superficie (pelle e simili).",
         "setting.subsurface_scatter_quality.label": "Diffusione sotto la superficie",
         "setting.sync_interval.about": "Aggiornamenti dello schermo per frame; imposta il frame rate solo mentre il limite di frame rate è 0.",
@@ -572,6 +573,10 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "status.xefg_active": "XeSS Frame Generation è attivo ({0}x).",
+        "status.xefg_fallback": "XeSS Frame Generation non è disponibile: {0}. I frame vengono presentati senza generazione.",
+        "status.xefg_starting": "La swap chain di XeSS Frame Generation non è ancora inizializzata.",
+        "status.xefg_waiting": "XeSS Frame Generation è in attesa di dati compatibili dall'upscaler."
     }
 }
