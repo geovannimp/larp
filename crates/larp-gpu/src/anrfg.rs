@@ -259,10 +259,28 @@ fn load_module(path: &Path) -> Result<windows_sys::Win32::Foundation::HMODULE, S
     Ok(module)
 }
 
-/// Whether the provider file carries a valid Authenticode signature, as
-/// the Streamline interposer's check does (`crate::slfg`). The official
-/// FG-V.B20 DLL is EV-signed by Apex Compute; a file that fails this is
-/// neither loaded nor initialised.
+/// SHA-256 of Apex Compute's certificate's SubjectPublicKeyInfo.
+///
+/// A valid Authenticode chain only proves that *some* trusted publisher
+/// signed the file. A patched provider re-signed with any other trusted
+/// certificate would still pass that check, so the signer's key is pinned
+/// too: only the official Apex Compute EV key may load. The public key is
+/// hashed rather than the certificate so a renewed certificate with the
+/// same key keeps working.
+///
+/// The pin is the trust anchor. Revocation is intentionally not checked
+/// during load (WTD_REVOKE_NONE, cache-only, no network), so an offline
+/// launch never fails on an unreachable revocation endpoint.
+const APEX_SPKI_SHA256: [u8; 32] = [
+    0xd5, 0x49, 0x53, 0x0c, 0x4e, 0x18, 0x6a, 0x77, 0x6b, 0x28, 0xfd, 0xae, 0x0b, 0xa6, 0x39, 0x14, 0xb3, 0x96,
+    0xb2, 0xa1, 0x98, 0x3c, 0x0e, 0xaa, 0x5c, 0x77, 0x5c, 0xc8, 0x5a, 0x8c, 0x19, 0x1e,
+];
+
+/// Whether the provider file carries a valid Authenticode signature from
+/// the pinned Apex Compute key, as the Streamline interposer's check does
+/// (`crate::slfg`). The official FG-V.B20 DLL is EV-signed by Apex
+/// Compute; a file signed by any other publisher — including a re-signed
+/// copy — is neither loaded nor initialised.
 fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
@@ -285,14 +303,135 @@ fn verify_signature(path: &Path) -> Result<(), String> {
     let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     // SAFETY: filled structures that live through both calls.
     let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    // The pin must come from the state this verification produced, so it is
+    // read before the state is closed and describes the signature that was
+    // actually validated. `WinVerifyTrust` filled `hWVTStateData`.
+    let pin = match code {
+        0 => pin_signer(&data),
+        _ => Ok(()),
+    };
     data.dwStateAction = WTD_STATEACTION_CLOSE;
-    // SAFETY: as above; closes the state the first call opened.
+    // SAFETY: as above; closes the state the first call opened, on every
+    // path, and owns no other handle.
     unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} is not validly signed ({code:#x})", path.display()))
+    if code != 0 {
+        return Err(format!("{} is not validly signed ({code:#x})", path.display()));
     }
+    pin.map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// Checks that the primary signer of the WinTrust state is Apex Compute's
+/// pinned key, by hashing its SubjectPublicKeyInfo.
+///
+/// The chain has already verified; this is what refuses a file signed by a
+/// different trusted publisher. The returned error names the signer for
+/// diagnosis, but the hash is the decision.
+fn pin_signer(data: &windows_sys::Win32::Security::WinTrust::WINTRUST_DATA) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CALG_SHA_256, CryptHashPublicKeyInfo, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        CRYPT_PROVIDER_CERT, WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData,
+    };
+
+    if data.hWVTStateData.is_null() {
+        return Err("the signature check left no state to read the signer from".to_owned());
+    }
+    // SAFETY: `hWVTStateData` is the live state the verification above
+    // opened; the helpers borrow from it only for this call.
+    let provider = unsafe { WTHelperProvDataFromStateData(data.hWVTStateData) };
+    if provider.is_null() {
+        return Err("the signature check reported no signer".to_owned());
+    }
+    // The primary signer is the one `WinVerifyTrust` validates; secondary
+    // signatures on a multiply signed file are not considered.
+    // SAFETY: a live provider data block from the state.
+    let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
+    if signer.is_null() {
+        return Err("the signature check reported no signer".to_owned());
+    }
+    // SAFETY: a live signer block from the state.
+    let cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+    if cert.is_null() {
+        return Err("the signature check reported no signer certificate".to_owned());
+    }
+    // SAFETY: a live provider certificate from the state.
+    let cert: CRYPT_PROVIDER_CERT = unsafe { *cert };
+    if cert.pCert.is_null() {
+        return Err("the signer has no certificate".to_owned());
+    }
+    let subject = signer_subject(cert.pCert);
+    // SAFETY: a live certificate context from the state.
+    let info = unsafe { (*cert.pCert).pCertInfo };
+    if info.is_null() {
+        return Err(format!("its signer {} has no certificate details", subject_name(&subject)));
+    }
+    let mut hash = [0u8; 32];
+    let mut hash_len = hash.len() as u32;
+    // SAFETY: a live certificate's public key info, and a buffer of the
+    // length handed in; SHA-256 is exactly 32 bytes.
+    let hashed = unsafe {
+        CryptHashPublicKeyInfo(
+            0,
+            CALG_SHA_256,
+            0,
+            X509_ASN_ENCODING,
+            std::ptr::addr_of!((*info).SubjectPublicKeyInfo),
+            hash.as_mut_ptr(),
+            &mut hash_len,
+        )
+    };
+    if hashed == 0 {
+        return Err(format!(
+            "its signer {} has a public key that could not be hashed ({})",
+            subject_name(&subject),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if hash_len != hash.len() as u32 || hash != APEX_SPKI_SHA256 {
+        return Err(format!(
+            "its signer {} is not Apex Compute (public key SHA-256 {}); a re-signed or other publisher's copy is refused",
+            subject_name(&subject),
+            hex(&hash)
+        ));
+    }
+    Ok(())
+}
+
+/// The signer certificate's simple display name, for error messages only.
+fn signer_subject(cert: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT) -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW};
+    let mut name = [0u16; 256];
+    // SAFETY: a live certificate context; the buffer is writable for its
+    // given length.
+    let len = unsafe {
+        CertGetNameStringW(
+            cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            0,
+            std::ptr::null(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if len <= 1 || len as usize > name.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..len as usize - 1]))
+}
+
+/// A signer subject for an error, or a neutral phrase.
+fn subject_name(subject: &Option<String>) -> &str {
+    match subject {
+        Some(subject) if !subject.is_empty() => subject,
+        _ => "unknown",
+    }
+}
+
+/// Lowercase hex, for an error's computed digest.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The export `name` of `module`, as the header's signature.
