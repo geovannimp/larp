@@ -2684,8 +2684,23 @@ fn total_ram_gib() -> Option<u64> {
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    default_workers_for_host(logical, ram_gib, crate::host::on_wine())
+}
+
+/// [`default_workers_for`] for a host whose driver does (`wine`: does not) compile the
+/// pipelines on these workers. Under Wine (vkd3d-proton) it translates in process, so a
+/// worker's working set is far below the native driver's: a 15 GiB PC peaked at 4 GB with 12
+/// workers, and its cold start ended 19 % sooner with 8 than with the 4 the native estimate
+/// allows (293 s at 4, 236 s at 8, 230 s at 12, 19,441 shaders each).
+fn default_workers_for_host(logical: usize, ram_gib: Option<u64>, wine: bool) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    let cap = memory_cap(ram_gib);
+    let cap = if wine && ram_gib.is_some_and(|gb| gb <= 16) {
+        8.min(cpu_target)
+    } else {
+        cap
+    };
+    cpu_target.min(cap).max(2)
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -3607,6 +3622,12 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(32)), 9);
         assert_eq!(default_workers_for(24, Some(31)), 12);
         assert_eq!(default_workers_for(12, Some(15)), 4);
+        // Under Wine a 16 GiB PC takes 8 (its workers peak at 4 GB, measured), and the
+        // processors still cap the count.
+        assert_eq!(default_workers_for_host(12, Some(15), true), 8);
+        assert_eq!(default_workers_for_host(4, Some(15), true), 3);
+        assert_eq!(default_workers_for_host(12, Some(31), true), 9);
+        assert_eq!(default_workers_for_host(12, Some(15), false), 4);
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
